@@ -2,7 +2,6 @@
 name = "context-curator"
 version = "0.0.2"
 description = "Relevance-driven working-set policy and curated context store for Claude Code."
-license = { text = "LicenseRef-MITNC-1.0" }
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.6",
