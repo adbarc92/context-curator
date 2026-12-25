@@ -46,7 +46,7 @@ node .atlas/atlas.mjs parity --outcomes outcomes.json
 Remove-Item outcomes.json
 ```
 Pass bar:
-- `lint` prints 0 messages.
+- `lint` prints `lint: ok` (0 issues).
 - `outcomes.json` has 0 `could-not-run` and 0 `fail` entries.
 - `parity` exits 0 with 0 failures and 0 warnings.
 - After committing on a feature branch: `node .atlas/atlas.mjs check formchange --base <base-sha>` prints 0 violations.

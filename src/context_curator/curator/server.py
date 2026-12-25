@@ -86,9 +86,11 @@ def run(db_path: str) -> int:
     token = runtime.new_token()
     started = utcnow_iso()
     embedder = make_embedder()                        # cheap: model load is lazy (.dim known now)
+    allowed_prefix = os.environ.get("CC_ALLOWED_PREFIX") or None
     warming_state = "warming" if config.CURATOR_EMBEDDER == "hashing" else "provisioning"
     base = {"pid": os.getpid(), "port": port, "token": token,
-            "dim": embedder.dim, "started_at": started, "embedder": config.CURATOR_EMBEDDER}
+            "dim": embedder.dim, "started_at": started, "embedder": config.CURATOR_EMBEDDER,
+            "allowed_prefix": allowed_prefix}
     runtime.write_runtime(rt, {"state": warming_state, **base})   # discoverable BEFORE load
     try:
         embedder.embed("warmup")                      # force model load now (download if needed)
@@ -99,7 +101,6 @@ def run(db_path: str) -> int:
         runtime.remove_runtime(rt)                        # crash-cleanup: no frozen warming file
         runtime.release_lock(lock)
         return 1
-    allowed_prefix = os.environ.get("CC_ALLOWED_PREFIX") or None
     read_store = SqliteStore(db_path=db_path, embedder=embedder, allowed_prefix=allowed_prefix)
     write_store = SqliteStore(db_path=db_path, embedder=embedder, allowed_prefix=allowed_prefix)
     reconcile.migrate_wrong_dim_once(write_store, dim=embedder.dim)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,6 +77,15 @@ def load_config() -> GuardConfig:
                 ):
                     pair = (p[0], p[1])
                     if pair not in seen_p:
+                        try:
+                            re.compile(p[1])
+                        except re.error as e:
+                            print(
+                                f"[context-curator] ignoring invalid regex {p[0]!r} in "
+                                f"{candidate}: {e}",
+                                file=sys.stderr,
+                            )
+                            continue
                         patterns.append(pair)
                         seen_p.add(pair)
     return GuardConfig(sensitive_globs=globs, secret_patterns=patterns)

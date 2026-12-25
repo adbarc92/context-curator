@@ -95,11 +95,19 @@ def test_broken_symlink_named_sensitive_still_caught(tmp_path):
 @pytest.mark.parametrize("cmd", [
     'echo x > ".env"',
     "echo x >> '.aws/credentials'",
+    "echo x > C:/Users/alice/.env",
     "echo x | tee -a .env",
     'echo x | tee -ai ".env" out.log',
     "cp foo.txt .env",
     'mv foo.txt ".aws/credentials"',
     "cp id_pub .ssh/",
+    "cp id_pub ~/.ssh",
+    "mv creds ~/.aws",
+    "sudo -u root cp foo.txt .env",
+    "env -u FOO tee .env",
+    "set -e\ncp foo.txt .env",
+    "# comment\ncp foo.txt .env",
+    "(cp foo.txt .env)",
     "sed -i 's/a/b/' .env",
     'sed -i.bak "s/a/b/" ".env"',
     "sed -i '' 's/a/b/' .env",
@@ -315,3 +323,109 @@ def test_pre_tool_use_import_does_not_load_pydantic_or_sqlite3():
     )
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert r.stdout.strip() == "OK"
+
+
+# --- 6. Adversarial review P0/P1 regression tests ---------------------------
+
+def test_invalid_regex_in_guard_config_is_skipped_not_fatal(tmp_path, monkeypatch, capsys):
+    cfg_file = tmp_path / "bad-regex.json"
+    cfg_file.write_text(
+        json.dumps({"secret_patterns": [["broken", "["]]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CC_GUARD_CONFIG", str(cfg_file))
+    cfg = load_config()
+    assert all(name != "broken" for name, _ in cfg.secret_patterns)
+    assert "ignoring invalid regex" in capsys.readouterr().err
+
+    # Decision log redaction and PostToolUse still redact default secrets cleanly
+    monkeypatch.setattr(dl, "decisions_dir", lambda: tmp_path / "decisions")
+    dl.record_decision("s1", "key AKIAIOSFODNN7EXAMPLE", "stickiness", ["k1"])
+    rec = dl.read_recent("s1", 1)[0]
+    assert "AKIAIOSFODNN7EXAMPLE" not in rec.prompt_preview
+
+
+def test_subagent_stop_redacts_secrets_and_truncates(tmp_path):
+    tp = tmp_path / "sub.jsonl"
+    summary_text = "found key AKIAIOSFODNN7EXAMPLE " + ("z" * 40_000)
+    tp.write_text(
+        json.dumps(
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": summary_text}]}}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    s = InMemoryStore(embedder=HashingEmbedder(dim=16))
+    subagent_stop.handle({"transcript_path": str(tp), "session_id": "sub1"}, s)
+    got = s.retrieve("shared:exploration:sub1")
+    assert got is not None
+    assert "AKIAIOSFODNN7EXAMPLE" not in got.content
+    assert "[REDACTED:aws-access-key-id]" in got.content
+    assert got.content.endswith("…[truncated]")
+
+
+def test_decision_log_redacts_secret_straddling_80_char_boundary(tmp_path, monkeypatch):
+    from context_curator.hooks import user_prompt_submit as ups
+
+    monkeypatch.setattr(dl, "decisions_dir", lambda: tmp_path / "decisions")
+    monkeypatch.setattr(ups.config, "CURATOR_ONLOAD_ENABLED", False)
+    s = InMemoryStore(embedder=HashingEmbedder(dim=16))
+    s.store("session:x:tool:a", "alpha")
+    # Secret starts at char 70, straddling the 80-char preview boundary
+    prompt = ("a" * 70) + "AKIAIOSFODNN7EXAMPLE trailing"
+    ups.handle({"prompt": prompt, "session_id": "s-boundary"}, s)
+    rec = dl.read_recent("s-boundary", 1)[0]
+    assert "AKIAIOS" not in rec.prompt_preview
+    assert len(rec.prompt_preview) <= 80
+
+
+def test_curator_client_rejects_tenant_mismatch_and_malformed_json_types(tmp_path, monkeypatch):
+    from context_curator.curator import config as curator_config
+
+    db = str(tmp_path / "tenant.db")
+    runtime.write_runtime(
+        curator_config.runtime_path(db),
+        {
+            "state": "ready",
+            "pid": os.getpid(),
+            "port": 1,
+            "token": "tok",
+            "dim": 384,
+            "started_at": "2026-12-25T00:00:00+00:00",
+            "embedder": "hashing",
+            "allowed_prefix": "proj:a",
+        },
+    )
+    monkeypatch.setenv("CC_DB_PATH", db)
+    monkeypatch.setenv("CC_ALLOWED_PREFIX", "proj:b")
+    with pytest.raises(client.CuratorUnavailable) as exc:
+        client.request_onload("p", k=10, token_budget=None)
+    assert exc.value.respawn is False
+
+    # Malformed non-dict banner or non-str proof raises CuratorUnavailable (not TypeError)
+    assert runtime.verify_proof("tok", "nonce", 123) is False  # type: ignore[arg-type]
+    assert runtime.verify_client_proof("tok", "nonce", None) is False  # type: ignore[arg-type]
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def serve_list():
+        try:
+            conn, _ = srv.accept()
+            f = conn.makefile("rwb")
+            f.readline()
+            f.write(b"[]\n")
+            f.flush()
+            conn.close()
+        except OSError:
+            pass
+
+    threading.Thread(target=serve_list, daemon=True).start()
+    try:
+        with pytest.raises(client.CuratorUnavailable):
+            client.request_onload_at(
+                "127.0.0.1", port, "tok", "p", k=10, token_budget=None, deadline_s=2.0
+            )
+    finally:
+        srv.close()

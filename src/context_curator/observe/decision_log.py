@@ -113,6 +113,7 @@ def record_decision(session_id: str, prompt_preview: str, source: str,
             clean_preview = redact_secrets(clean_preview, load_config().secret_patterns)
         except Exception:
             pass
+        clean_preview = clean_preview[:80]
         rec = DecisionRecord(
             ts=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             session_id=session_id,

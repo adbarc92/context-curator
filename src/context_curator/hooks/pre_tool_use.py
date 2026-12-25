@@ -15,8 +15,13 @@ _REDIRECT_FALLBACK = re.compile(
     r"""(?:>>|>\||>|<>|\btee\b(?:\s+-\S+)*)\s*(?:"([^"]+)"|'([^']+)'|([^\s;|&<>'"]+))"""
 )
 _REDIR_OPS = {">", ">>", ">|", "<>", "&>", "&>>"}
-_SEP_OPS = {"|", "||", "&&", ";", "&", "\n"}
-_WRAPPER_CMDS = {"sudo", "env", "command", "builtin"}
+_SEP_OPS = {"|", "||", "&&", ";", "&", "\n", "(", ")", "{", "}"}
+_WRAPPER_VALUE_FLAGS: dict[str, set[str]] = {
+    "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U"},
+    "env": {"-u", "-C", "-S"},
+    "command": set(),
+    "builtin": set(),
+}
 _GUARDED = {"Write", "Edit", "MultiEdit", "NotebookEdit", "Bash"}
 
 
@@ -39,17 +44,23 @@ def _segment_write_targets(seg: list[str]) -> list[str]:
         cleaned.append(tok)
         i += 1
 
-    # Skip leading env assignments (`FOO=bar`) and wrapper commands (`sudo`, `env`, `command`)
+    # Skip leading env assignments (`FOO=bar`) and wrapper commands (`sudo -u root`, `env -u X`)
     idx = 0
     while idx < len(cleaned):
         t = cleaned[idx]
         if "=" in t and not t.startswith("-") and not t.startswith("/"):
             idx += 1
             continue
-        if t in _WRAPPER_CMDS:
+        if t in _WRAPPER_VALUE_FLAGS:
+            val_flags = _WRAPPER_VALUE_FLAGS[t]
             idx += 1
             while idx < len(cleaned) and cleaned[idx].startswith("-"):
+                flag = cleaned[idx]
                 idx += 1
+                if flag == "--":
+                    break
+                if flag in val_flags and idx < len(cleaned):
+                    idx += 1
             continue
         break
     if idx >= len(cleaned):
@@ -90,16 +101,18 @@ def _segment_write_targets(seg: list[str]) -> list[str]:
                 operands.append(a)
             j += 1
         if target_dir:
+            td_base = target_dir.rstrip("/\\")
             targets.append(target_dir)
             for op in operands:
-                targets.append(f"{target_dir.rstrip('/')}/{os.path.basename(op)}")
+                targets.append(f"{td_base}/{os.path.basename(op)}")
         elif len(operands) >= 2:
             dest = operands[-1]
             targets.append(dest)
-            if dest.endswith("/") or dest.endswith("\\") or os.path.isdir(dest):
-                dest_base = dest.rstrip("/\\")
-                for op in operands[:-1]:
-                    targets.append(f"{dest_base}/{os.path.basename(op)}")
+            # Always also check dest/<src_basename> so `cp key ~/.ssh` or `mv a .aws` is caught
+            # even when the destination directory does not yet exist or lacks a trailing slash.
+            dest_base = dest.rstrip("/\\")
+            for op in operands[:-1]:
+                targets.append(f"{dest_base}/{os.path.basename(op)}")
     elif cmd == "sed":
         in_place = False
         has_expr_flag = False
@@ -140,8 +153,9 @@ def _segment_write_targets(seg: list[str]) -> list[str]:
 def _extract_bash_write_targets(cmd: str) -> list[str]:
     """Extract potential file-write targets from a Bash command (redirects, tee, cp/mv, sed -i)."""
     try:
-        lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
-        lex.whitespace_split = False
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n")
+        lex.whitespace = " \t\r"
+        lex.whitespace_split = True
         tokens = list(lex)
     except ValueError:
         # Unmatched quotes: fall back to quote-stripping regex for redirects/tee

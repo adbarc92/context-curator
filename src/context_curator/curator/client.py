@@ -3,6 +3,7 @@ onload, under one shared deadline (design §6.1). Raises CuratorUnavailable on a
 from __future__ import annotations
 
 import json
+import os
 import socket
 import time
 
@@ -38,6 +39,9 @@ def request_onload(prompt: str, *, k: int, token_budget) -> list[str]:
     if d.state != "ready":
         raise CuratorUnavailable(f"state={d.state}", respawn=d.respawn)
     info = d.info or {}
+    expected_prefix = os.environ.get("CC_ALLOWED_PREFIX") or None
+    if info.get("allowed_prefix") != expected_prefix:
+        raise CuratorUnavailable("tenant prefix mismatch", respawn=False)
     try:                                             # a corrupt 'ready' file (missing/bad port,
         port, token = int(info["port"]), info["token"]   # token) must fail-open, not raise raw
     except (KeyError, ValueError, TypeError) as e:
@@ -92,7 +96,9 @@ def request_onload_at(
         f.flush()
         s.settimeout(_to())
         banner = json.loads(_readline_bounded(f))
-        if not runtime.verify_proof(token, nonce, banner.get("proof", "")):
+        if not isinstance(banner, dict) or not runtime.verify_proof(
+            token, nonce, banner.get("proof", "")
+        ):
             raise CuratorUnavailable("bad proof")  # stranger / wrong server -> NO prompt sent
         f.write(
             (
@@ -103,12 +109,15 @@ def request_onload_at(
         f.flush()
         s.settimeout(_to())
         resp = json.loads(_readline_bounded(f))
-        if not resp.get("ok"):
+        if not isinstance(resp, dict) or not resp.get("ok"):
             raise CuratorUnavailable("not ok")
-        return list(resp.get("keys", []))
+        keys = resp.get("keys", [])
+        if not isinstance(keys, list):
+            raise CuratorUnavailable("bad keys")
+        return list(keys)
     except CuratorUnavailable:
         raise
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, TypeError, AttributeError) as e:
         raise CuratorUnavailable(str(e)) from e
     finally:
         if s is not None:

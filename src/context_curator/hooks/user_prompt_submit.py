@@ -48,8 +48,9 @@ def handle(event: dict, store: Store) -> HookResult:
     # empty by by_key). Fail-open: observability must never break injection.
     source = "curator" if (keys and chunks) else ("stickiness" if chunks else "none")
     try:
+        # Pass a wide slice so secrets straddling char 80 are intact for redaction before truncation
         record_decision(event.get("session_id", "") or "unknown",
-                        prompt[:80], source, [c.key for c in chunks])
+                        prompt[:1024], source, [c.key for c in chunks])
     except Exception:
         pass
     block = format_block(chunks, title=_TITLE)

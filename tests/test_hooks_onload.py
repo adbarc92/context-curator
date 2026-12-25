@@ -187,6 +187,7 @@ def test_ups_curator_returns_empty_falls_back_to_recency(tmp_path, monkeypatch):
     # the DARK DEFAULT: a warm curator with the flag off returns {keys:[]} (no exception);
     # the hook must inject the recency floor, NOT nothing (final-review C1)
     from context_curator.hooks import user_prompt_submit as ups
+    monkeypatch.setattr(ups.config, "CURATOR_ONLOAD_ENABLED", True)
     s = _sqlite(tmp_path)
     s.store("session:x:tool:a", "alpha")
     monkeypatch.setattr(ups.client, "request_onload", lambda prompt, *, k, token_budget: [])

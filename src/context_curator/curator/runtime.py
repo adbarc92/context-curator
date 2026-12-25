@@ -9,6 +9,8 @@ import os
 import secrets
 import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,7 +28,9 @@ def make_proof(token: str, nonce: str) -> str:
 
 
 def verify_proof(token: str, nonce: str, proof: str) -> bool:
-    return hmac.compare_digest(make_proof(token, nonce), proof or "")
+    if not isinstance(proof, str):
+        return False
+    return hmac.compare_digest(make_proof(token, nonce), proof)
 
 
 def make_client_proof(token: str, nonce: str) -> str:
@@ -37,27 +41,48 @@ def make_client_proof(token: str, nonce: str) -> str:
 
 
 def verify_client_proof(token: str, nonce: str, proof: str) -> bool:
-    return hmac.compare_digest(make_client_proof(token, nonce), proof or "")
+    if not isinstance(proof, str):
+        return False
+    return hmac.compare_digest(make_client_proof(token, nonce), proof)
 
 
 def write_runtime(path: Path, info: dict) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
     payload = json.dumps(info).encode("utf-8")
-    if os.name != "nt":
-        # Create with 0o600 from inception so the token is never world-readable even briefly.
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        fd = os.open(str(tmp), flags, 0o600)
+    # NamedTemporaryFile uses O_CREAT|O_EXCL|O_NOFOLLOW with 0o600 on POSIX (no symlink follow or
+    # pre-existing mode race), then os.replace atomically publishes it.
+    fd_file = tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=str(path.parent),
+        prefix=".curator.",
+        suffix=".tmp",
+        delete=False,
+    )
+    tmp_path = Path(fd_file.name)
+    try:
         try:
-            os.write(fd, payload)
+            fd_file.write(payload)
+            fd_file.flush()
         finally:
-            os.close(fd)
+            fd_file.close()
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+        for attempt in range(6):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 5:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    except Exception:
         try:
-            os.chmod(tmp, 0o600)
+            tmp_path.unlink()
         except OSError:
             pass
-    else:
-        tmp.write_bytes(payload)
-    os.replace(tmp, path)                      # atomic publish
+        raise
 
 
 def read_runtime(path: Path) -> dict | None:
@@ -78,6 +103,8 @@ def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
+        if pid > 0xFFFFFFFF:
+            return False
         import ctypes
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000

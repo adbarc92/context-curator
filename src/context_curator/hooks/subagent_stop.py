@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 
 from context_curator.capture.subagent import capture_subagent_summary
+from context_curator.capture.tool_result import CAPTURE_MAX_CONTENT
 from context_curator.guard.config import CAPTURE_TTL_S, load_config
 from context_curator.guard.paths import is_sensitive_path
+from context_curator.guard.secrets import redact_secrets
 from context_curator.hooks._io import HookResult, run_hook
 from context_curator.store.interface import Store
 
@@ -78,6 +80,10 @@ def extract_summary(event: dict) -> str:
 
 def handle(event: dict, store: Store) -> HookResult:
     summary = extract_summary(event)
+    if summary:
+        if len(summary) > CAPTURE_MAX_CONTENT:
+            summary = summary[:CAPTURE_MAX_CONTENT] + "\n…[truncated]"
+        summary = redact_secrets(summary, load_config().secret_patterns)
     subagent_id = event.get("session_id", "") or "unknown-subagent"
     capture_subagent_summary(store, subagent_id=subagent_id, summary=summary,
                              ttl_s=CAPTURE_TTL_S)
