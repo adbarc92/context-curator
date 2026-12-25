@@ -1,3 +1,5 @@
+import pytest
+
 from context_curator.models import Chunk
 
 
@@ -93,23 +95,72 @@ def test_list_includes_exact_prefix_key(store):
 
 
 # --- scope-enforcement contract (scoped_store fixture, allowed_prefix=proj:a) ---
-def test_scoped_retrieve_blocks_out_of_scope(scoped_store):
+def _seed_cross_tenant(store_factory, tmp_path, items):
+    """Seed both in-scope (`proj:a:*`) and out-of-scope (`proj:b:*`) rows and return a scoped
+    view (`allowed_prefix='proj:a'`). For SQLite an unscoped writer seeds the shared DB file; for
+    InMemoryStore we seed an unscoped instance then narrow its `_allowed_prefix`."""
+    unscoped = store_factory(tmp_path, allowed_prefix=None)
+    for key, content, tags in items:
+        unscoped.store(key, content, tags=tags)
+    if hasattr(unscoped, "_conn"):
+        unscoped.close()
+        return store_factory(tmp_path, allowed_prefix="proj:a")
+    unscoped._allowed_prefix = "proj:a"
+    return unscoped
+
+
+def test_scoped_store_rejects_out_of_scope_write(scoped_store):
     scoped_store.store("proj:a:doc", "mine")
-    scoped_store.store("proj:b:doc", "theirs")  # writes bypass scope; reads must not
-    assert scoped_store.retrieve("proj:a:doc").content == "mine"
-    assert scoped_store.retrieve("proj:b:doc") is None
+    with pytest.raises(PermissionError):
+        scoped_store.store("proj:b:doc", "theirs")
 
 
-def test_scoped_query_never_returns_out_of_scope(scoped_store):
-    scoped_store.store("proj:a:1", "mine", tags=["t"])
-    scoped_store.store("proj:b:1", "theirs", tags=["t"])
-    assert {c.key for c in scoped_store.query("x", tags=["t"], k=100)} == {"proj:a:1"}
+def test_scoped_evict_and_pin_reject_out_of_scope(store_factory, tmp_path):
+    scoped = _seed_cross_tenant(
+        store_factory, tmp_path, [("proj:a:doc", "mine", []), ("proj:b:doc", "theirs", [])]
+    )
+    assert scoped.evict("proj:b:doc") is False
+    assert scoped.pin("proj:b:doc") is False
+    # Verify the out-of-scope row was neither deleted nor mutated
+    if hasattr(scoped, "_conn"):
+        chk = store_factory(tmp_path, allowed_prefix=None)
+        got = chk.retrieve("proj:b:doc")
+        chk.close()
+    else:
+        scoped._allowed_prefix = None
+        got = scoped.retrieve("proj:b:doc")
+    assert got is not None and got.pin is False
 
 
-def test_scoped_list_never_returns_out_of_scope(scoped_store):
-    scoped_store.store("proj:a:1", "mine")
-    scoped_store.store("proj:b:1", "theirs")
-    assert scoped_store.list("proj") == ["proj:a:1"]
+def test_scoped_retrieve_blocks_out_of_scope(store_factory, tmp_path):
+    scoped = _seed_cross_tenant(
+        store_factory, tmp_path, [("proj:a:doc", "mine", []), ("proj:b:doc", "theirs", [])]
+    )
+    assert scoped.retrieve("proj:a:doc").content == "mine"
+    assert scoped.retrieve("proj:b:doc") is None
+
+
+def test_scoped_query_never_returns_out_of_scope(store_factory, tmp_path):
+    scoped = _seed_cross_tenant(
+        store_factory, tmp_path, [("proj:a:1", "mine", ["t"]), ("proj:b:1", "theirs", ["t"])]
+    )
+    assert {c.key for c in scoped.query("x", tags=["t"], k=100)} == {"proj:a:1"}
+
+
+def test_scoped_list_never_returns_out_of_scope(store_factory, tmp_path):
+    scoped = _seed_cross_tenant(
+        store_factory, tmp_path, [("proj:a:1", "mine", []), ("proj:b:1", "theirs", [])]
+    )
+    assert scoped.list("proj") == ["proj:a:1"]
+
+
+def test_list_escapes_sql_like_wildcards(store):
+    store.store("proj:my_app:a", "x")
+    store.store("proj:myXapp:a", "y")
+    store.store("proj:100%:a", "z")
+    store.store("proj:100X:a", "w")
+    assert store.list("proj:my_app") == ["proj:my_app:a"]
+    assert store.list("proj:100%") == ["proj:100%:a"]
 
 
 def test_query_orders_by_write_recency(store):
@@ -151,10 +202,11 @@ def test_all_live_chunks_not_truncated(store):
     assert len(store.all_live_chunks()) == 50   # NOT limited by query's k
 
 
-def test_all_live_chunks_scope_enforced(scoped_store):
-    scoped_store.store("proj:a:1", "x")
-    scoped_store.store("proj:b:1", "x")      # out of scope
-    assert {c.key for c in scoped_store.all_live_chunks()} == {"proj:a:1"}
+def test_all_live_chunks_scope_enforced(store_factory, tmp_path):
+    scoped = _seed_cross_tenant(
+        store_factory, tmp_path, [("proj:a:1", "x", []), ("proj:b:1", "x", [])]
+    )
+    assert {c.key for c in scoped.all_live_chunks()} == {"proj:a:1"}
 
 
 def test_query_distinct_content_keeps_the_newest_copy_and_still_fills_k(store):

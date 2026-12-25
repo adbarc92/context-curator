@@ -1,0 +1,80 @@
+{
+  "version": 2,
+  "kitVersion": "2.0.0",
+  "modules": [
+    {
+      "name": "core",
+      "globs": ["src/context_curator/*.py"],
+      "packages": [
+        "context_curator.bm25",
+        "context_curator.embeddings",
+        "context_curator.entities",
+        "context_curator.keys",
+        "context_curator.mcp_server",
+        "context_curator.models",
+        "context_curator.tokens"
+      ]
+    },
+    {
+      "name": "store",
+      "globs": ["src/context_curator/store/**/*.py"],
+      "packages": ["context_curator.store"]
+    },
+    {
+      "name": "guard",
+      "globs": ["src/context_curator/guard/**/*.py"],
+      "packages": ["context_curator.guard"]
+    },
+    {
+      "name": "hooks",
+      "globs": ["src/context_curator/hooks/**/*.py"],
+      "packages": ["context_curator.hooks"]
+    },
+    {
+      "name": "capture",
+      "globs": ["src/context_curator/capture/**/*.py"],
+      "packages": ["context_curator.capture"]
+    },
+    {
+      "name": "onload",
+      "globs": ["src/context_curator/onload/**/*.py"],
+      "packages": ["context_curator.onload"]
+    },
+    {
+      "name": "policy",
+      "globs": ["src/context_curator/policy/**/*.py"],
+      "packages": ["context_curator.policy"]
+    },
+    {
+      "name": "curator",
+      "globs": ["src/context_curator/curator/**/*.py"],
+      "packages": ["context_curator.curator"]
+    },
+    {
+      "name": "observe",
+      "globs": ["src/context_curator/observe/**/*.py"],
+      "packages": ["context_curator.observe"]
+    },
+    {
+      "name": "eval",
+      "globs": ["src/context_curator/eval/**/*.py"],
+      "packages": ["context_curator.eval"]
+    },
+    {
+      "name": "replay",
+      "globs": ["src/context_curator/replay/**/*.py"],
+      "packages": ["context_curator.replay"]
+    }
+  ],
+  "unmappedOnPurpose": [
+    "tests/**",
+    "scripts/**",
+    ".atlas/**"
+  ],
+  "checks": {
+    "docs": "shadow",
+    "formchange": "shadow",
+    "lint": "shadow",
+    "duty": "shadow"
+  }
+}

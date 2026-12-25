@@ -4,14 +4,14 @@ emits a distinct marker so a fail-open bypass is visible."""
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from context_curator.embeddings import NullEmbedder
-from context_curator.store.interface import Store
-from context_curator.store.paths import resolve_db_path
-from context_curator.store.sqlite_store import SqliteStore, sweep_expired
+if TYPE_CHECKING:
+    from context_curator.store.interface import Store
 
 ALERT = "[context-curator GUARD-FAILOPEN]"   # distinct, greppable marker
 
@@ -35,8 +35,15 @@ def read_event() -> dict:
 
 
 def open_store() -> Store:
-    store = SqliteStore(db_path=resolve_db_path(), embedder=NullEmbedder())
-    log(f"context-curator: capture DB = {resolve_db_path()}")
+    # Lazy imports keep PreToolUse (`needs_store=False`) off pydantic/sqlite3 cold-start cost.
+    from context_curator.embeddings import NullEmbedder
+    from context_curator.store.paths import resolve_db_path
+    from context_curator.store.sqlite_store import SqliteStore, sweep_expired
+
+    db_path = resolve_db_path()
+    allowed_prefix = os.environ.get("CC_ALLOWED_PREFIX") or None
+    store = SqliteStore(db_path=db_path, embedder=NullEmbedder(), allowed_prefix=allowed_prefix)
+    log(f"context-curator: capture DB = {db_path}")
     try:
         sweep_expired(store)
     except Exception as e:        # sweep is best-effort

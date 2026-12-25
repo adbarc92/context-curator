@@ -53,6 +53,16 @@ def request_onload(prompt: str, *, k: int, token_budget) -> list[str]:
     )
 
 
+MAX_LINE_BYTES = 65_536
+
+
+def _readline_bounded(f, max_bytes: int = MAX_LINE_BYTES) -> bytes:
+    line = f.readline(max_bytes + 1)
+    if len(line) > max_bytes:
+        raise ValueError("line exceeds maximum length")
+    return line
+
+
 def request_onload_at(
     host: str,
     port: int,
@@ -74,10 +84,14 @@ def request_onload_at(
         s.settimeout(_to())
         f = s.makefile("rwb")
         nonce = runtime.new_nonce()
-        f.write((json.dumps({"op": "hello", "nonce": nonce}) + "\n").encode())  # NO prompt/token
+        client_proof = runtime.make_client_proof(token, nonce)
+        f.write(
+            (json.dumps({"op": "hello", "nonce": nonce, "client_proof": client_proof}) + "\n")
+            .encode()
+        )  # NO prompt or plaintext token
         f.flush()
         s.settimeout(_to())
-        banner = json.loads(f.readline())
+        banner = json.loads(_readline_bounded(f))
         if not runtime.verify_proof(token, nonce, banner.get("proof", "")):
             raise CuratorUnavailable("bad proof")  # stranger / wrong server -> NO prompt sent
         f.write(
@@ -88,7 +102,7 @@ def request_onload_at(
         )
         f.flush()
         s.settimeout(_to())
-        resp = json.loads(f.readline())
+        resp = json.loads(_readline_bounded(f))
         if not resp.get("ok"):
             raise CuratorUnavailable("not ok")
         return list(resp.get("keys", []))

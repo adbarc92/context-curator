@@ -4,6 +4,7 @@ scale). Embeddings serialize as JSON text (cosine ranking is M3)."""
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,6 +15,9 @@ from context_curator.models import Chunk, utcnow_iso
 from context_curator.store.expiry import is_expired
 from context_curator.store.interface import Store
 from context_curator.tokens import estimate_tokens
+
+_SCHEMA_VERSION = 2
+_CONV_RE = re.compile(r"proj:[^:]+:conventions")
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS chunks (
@@ -34,7 +38,14 @@ CREATE TABLE IF NOT EXISTS cc_meta (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_chunks_seq ON chunks(seq DESC);
+CREATE INDEX IF NOT EXISTS idx_chunks_expires ON chunks(expires_at);
 """
+
+
+def _escape_like(prefix: str) -> str:
+    """Escape SQL LIKE wildcards (`\\`, `%`, `_`) for use with `ESCAPE '\\'`."""
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _compute_expires_at(created_at: str, ttl_s: int | None, pin: bool) -> str | None:
@@ -59,9 +70,13 @@ class SqliteStore(Store):
         self._conn = sqlite3.connect(db_path, check_same_thread=False,
                                      isolation_level=None, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
-        self._conn.executescript(_DDL)      # multi-statement DDL needs executescript
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        ver = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if ver < _SCHEMA_VERSION:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.executescript(_DDL)      # multi-statement DDL needs executescript
+            self._conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
         self._embedder = embedder
         self._allowed_prefix = allowed_prefix
 
@@ -83,13 +98,17 @@ class SqliteStore(Store):
             embedding=json.loads(row["embedding"]) if row["embedding"] else None,
         )
 
-    def _is_expired(self, row: sqlite3.Row) -> bool:
-        return is_expired(row["created_at"], row["ttl_s"], bool(row["pin"]))
+    def _is_expired(self, row: sqlite3.Row, now: datetime | None = None) -> bool:
+        return is_expired(row["created_at"], row["ttl_s"], bool(row["pin"]), now=now)
 
     # --- interface ---------------------------------------------------------
     def store(self, key: str, content: str, tags: list[str] | None = None,
               ttl_s: int | None = 86400, pin: bool = False,
               source: str = "tool:read", provenance: str | None = None) -> str:
+        if not is_within_scope(key, self._allowed_prefix):
+            raise PermissionError(
+                f"key {key!r} is outside allowed scope {self._allowed_prefix!r}"
+            )
         created_at = utcnow_iso()
         # Embed BEFORE the transaction so the write lock is not held during embedding. With the
         # NullEmbedder capture path this returns None (-> SQL NULL); the curator backfills bge.
@@ -138,7 +157,8 @@ class SqliteStore(Store):
     def query(self, task_context: str, tags: list[str] | None = None,
               k: int = 10, token_budget: int | None = None,
               distinct_content: bool = False) -> list[Chunk]:
-        # tenant scope enforced in SQL
+        now = _now()
+        # tenant scope enforced in SQL with LIKE wildcards escaped
         if self._allowed_prefix is None:
             rows = self._conn.execute(
                 "SELECT * FROM chunks ORDER BY seq DESC"
@@ -146,17 +166,16 @@ class SqliteStore(Store):
         else:
             p = self._allowed_prefix
             rows = self._conn.execute(
-                "SELECT * FROM chunks WHERE key = ? OR key LIKE ? ORDER BY seq DESC",
-                (p, p + ":%"),
+                "SELECT * FROM chunks WHERE key = ? OR key LIKE ? ESCAPE '\\' ORDER BY seq DESC",
+                (p, _escape_like(p) + ":%"),
             ).fetchall()
         out: list[Chunk] = []
         seen: set[str] = set()
         used = 0
         for row in rows:
-            if self._is_expired(row):
+            if self._is_expired(row, now=now):
                 continue
-            # Defence-in-depth: SQL LIKE treats `_`/`%` as wildcards, so a prefix
-            # containing them can over-match. Re-check scope in Python (as list/retrieve do).
+            # Defence-in-depth: re-check scope in Python.
             if not is_within_scope(row["key"], self._allowed_prefix):
                 continue
             c = self._row_to_chunk(row)
@@ -179,36 +198,110 @@ class SqliteStore(Store):
         return out
 
     def all_live_chunks(self) -> list[Chunk]:
+        now = _now()
         if self._allowed_prefix is None:
             rows = self._conn.execute("SELECT * FROM chunks ORDER BY seq DESC").fetchall()
         else:
             p = self._allowed_prefix
             rows = self._conn.execute(
-                "SELECT * FROM chunks WHERE key = ? OR key LIKE ? ORDER BY seq DESC",
-                (p, p + ":%"),
+                "SELECT * FROM chunks WHERE key = ? OR key LIKE ? ESCAPE '\\' ORDER BY seq DESC",
+                (p, _escape_like(p) + ":%"),
             ).fetchall()
         out: list[Chunk] = []
         for row in rows:
-            if self._is_expired(row):
+            if self._is_expired(row, now=now):
                 continue
-            # defence-in-depth: SQL LIKE treats `_`/`%` as wildcards (same guard as query)
             if not is_within_scope(row["key"], self._allowed_prefix):
                 continue
             out.append(self._row_to_chunk(row))
         return out
 
+    def live_chunks_for_onload(self, pool_chars: int) -> list[Chunk]:
+        """Column-projected streaming pool load for stickiness onload: walks `idx_chunks_seq`
+        newest-first, skips the 8 KB `embedding` column and Pydantic validation, filters pins /
+        conventions / expired rows, and stops as soon as `pool_chars` of content is collected."""
+        now = _now()
+        # 1-second safety margin guards ISO string microsecond formatting differences; exact
+        # datetime expiry is verified per streamed row below.
+        cutoff = (now - timedelta(seconds=1)).isoformat()
+        if self._allowed_prefix is None:
+            cur = self._conn.execute(
+                "SELECT key, content, tags, source, created_at, ttl_s, provenance "
+                "FROM chunks "
+                "WHERE pin = 0 AND (expires_at IS NULL OR expires_at >= ?) "
+                "ORDER BY seq DESC",
+                (cutoff,),
+            )
+        else:
+            p = self._allowed_prefix
+            cur = self._conn.execute(
+                "SELECT key, content, tags, source, created_at, ttl_s, provenance "
+                "FROM chunks "
+                "WHERE pin = 0 AND (expires_at IS NULL OR expires_at >= ?) "
+                "AND (key = ? OR key LIKE ? ESCAPE '\\') "
+                "ORDER BY seq DESC",
+                (cutoff, p, _escape_like(p) + ":%"),
+            )
+        out: list[Chunk] = []
+        used = 0
+        try:
+            for row in cur:
+                key = row[0]
+                if self._allowed_prefix is not None and not is_within_scope(
+                    key, self._allowed_prefix
+                ):
+                    continue
+                if _CONV_RE.fullmatch(key):
+                    continue
+                ttl_s = row[5]
+                created_at = row[4]
+                if ttl_s is not None and is_expired(created_at, ttl_s, False, now=now):
+                    continue
+                content = row[1]
+                out.append(
+                    Chunk.model_construct(
+                        key=key,
+                        content=content,
+                        tags=json.loads(row[2]),
+                        source=row[3],
+                        created_at=created_at,
+                        last_onloaded_at=None,
+                        pin=False,
+                        ttl_s=ttl_s,
+                        provenance=row[6],
+                        embedding=None,
+                    )
+                )
+                used += len(content)
+                if used >= pool_chars:
+                    break
+        finally:
+            cur.close()
+        return out
+
     def list(self, prefix: str) -> list[str]:
-        # boundary-aware: `prefix + ":%"` so `shared:contracts` never matches `shared:contractsX`
+        # boundary-aware + LIKE-escaped: `shared:contracts` never matches `shared:contractsX`,
+        # and wildcards (`%`, `_`, `\`) in `prefix` match literally.
         rows = self._conn.execute(
-            "SELECT key FROM chunks WHERE key = ? OR key LIKE ?", (prefix, prefix + ":%")
+            "SELECT key FROM chunks WHERE key = ? OR key LIKE ? ESCAPE '\\'",
+            (prefix, _escape_like(prefix) + ":%"),
         ).fetchall()
-        return [r["key"] for r in rows if is_within_scope(r["key"], self._allowed_prefix)]
+        return [
+            r["key"]
+            for r in rows
+            if (r["key"] == prefix or r["key"].startswith(prefix + ":"))
+            and is_within_scope(r["key"], self._allowed_prefix)
+        ]
 
     def evict(self, key: str) -> bool:
+        if not is_within_scope(key, self._allowed_prefix):
+            return False
         cur = self._conn.execute("DELETE FROM chunks WHERE key = ?", (key,))
         return cur.rowcount > 0
 
     def pin(self, key: str) -> bool:
+        if not is_within_scope(key, self._allowed_prefix):
+            return False
         cur = self._conn.execute(
             "UPDATE chunks SET pin = 1, expires_at = NULL WHERE key = ?", (key,)
         )

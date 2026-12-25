@@ -18,7 +18,13 @@ def resolve_db_path() -> str:
         return str(Path(env).expanduser().resolve())
     proj = os.environ.get("CLAUDE_PROJECT_DIR")   # plugin runs across repos -> per-project store
     if proj:
-        return str((Path(proj) / ".context-curator" / "store.db").resolve())
+        proj_root = Path(proj).resolve()
+        db = (Path(proj) / ".context-curator" / "store.db").resolve()
+        if not db.is_relative_to(proj_root):
+            raise ValueError(
+                f"resolved store path {db} escapes CLAUDE_PROJECT_DIR {proj_root}"
+            )
+        return str(db)
     here = Path(__file__).resolve()
     for parent in [here, *here.parents]:
         if (parent / ".git").exists() or (parent / "pyproject.toml").exists():

@@ -6,18 +6,60 @@ import json
 from pathlib import Path
 
 from context_curator.capture.subagent import capture_subagent_summary
-from context_curator.guard.config import CAPTURE_TTL_S
+from context_curator.guard.config import CAPTURE_TTL_S, load_config
+from context_curator.guard.paths import is_sensitive_path
 from context_curator.hooks._io import HookResult, run_hook
 from context_curator.store.interface import Store
 
+MAX_TRANSCRIPT_BYTES = 2 * 1024 * 1024
+
+
+def _is_safe_transcript_path(tp: str) -> Path | None:
+    """Validate `transcript_path`: reject path traversal (`..`), sensitive targets/symlinks,
+    symlink escapes outside the transcript's parent directory, and non-regular files."""
+    if not isinstance(tp, str) or not tp:
+        return None
+    raw = Path(tp)
+    if ".." in raw.parts:
+        return None
+    cfg = load_config()
+    if is_sensitive_path(tp, cfg.sensitive_globs):
+        return None
+    if raw.is_symlink():
+        try:
+            resolved = raw.resolve(strict=True)
+            parent_resolved = raw.parent.resolve(strict=True)
+        except OSError:
+            return None
+        if not resolved.is_relative_to(parent_resolved):
+            return None
+    else:
+        try:
+            resolved = raw.resolve(strict=True)
+        except OSError:
+            return None
+    if not resolved.is_file():
+        return None
+    return resolved
+
 
 def extract_summary(event: dict) -> str:
-    """Last assistant text message in the transcript, or '' if unavailable."""
+    """Last assistant text message in the transcript, or '' if unavailable or unsafe."""
     tp = event.get("transcript_path")
-    if not tp or not Path(tp).exists():
+    path = _is_safe_transcript_path(tp) if tp else None
+    if path is None:
+        return ""
+    try:
+        if path.stat().st_size > MAX_TRANSCRIPT_BYTES:
+            return ""
+        with path.open("rb") as f:
+            blob = f.read(MAX_TRANSCRIPT_BYTES + 1)
+    except OSError:
+        return ""
+    if len(blob) > MAX_TRANSCRIPT_BYTES:
         return ""
     text = ""
-    for line in Path(tp).read_text(encoding="utf-8").splitlines():
+    for line in blob.decode("utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line:
             continue

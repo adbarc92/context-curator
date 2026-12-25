@@ -20,6 +20,10 @@ class InMemoryStore(Store):
     def store(self, key: str, content: str, tags: list[str] | None = None,
               ttl_s: int | None = 86400, pin: bool = False,
               source: str = "tool:read", provenance: str | None = None) -> str:
+        if not is_within_scope(key, self._allowed_prefix):
+            raise PermissionError(
+                f"key {key!r} is outside allowed scope {self._allowed_prefix!r}"
+            )
         self._data[key] = Chunk(
             key=key,
             content=content,
@@ -84,10 +88,14 @@ class InMemoryStore(Store):
         ]
 
     def evict(self, key: str) -> bool:
+        if not is_within_scope(key, self._allowed_prefix):
+            return False
         self._seq.pop(key, None)
         return self._data.pop(key, None) is not None
 
     def pin(self, key: str) -> bool:
+        if not is_within_scope(key, self._allowed_prefix):
+            return False
         c = self._data.get(key)
         if c is None:
             return False

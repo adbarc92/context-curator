@@ -6,16 +6,20 @@ unterminated final fragment as torn and drop it."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from context_curator.guard.config import load_config
+from context_curator.guard.secrets import redact_secrets
 from context_curator.store.paths import resolve_db_path
 
 _WINDOW_BYTES = 64 * 1024            # bounded tail-read (~300 lines); statusline cost O(window)
 _SAFE = re.compile(r"[^A-Za-z0-9._-]")
+_MAX_SESSION_ID_LEN = 64             # caps filename length to prevent Windows MAX_PATH failures
 
 
 @dataclass
@@ -36,6 +40,9 @@ def decisions_dir() -> Path:
 
 def decision_log_path(session_id: str) -> Path:
     safe = _SAFE.sub("_", session_id) or "unknown"
+    if len(safe) > _MAX_SESSION_ID_LEN:
+        digest = hashlib.sha256(session_id.encode("utf-8", "replace")).hexdigest()[:12]
+        safe = f"{safe[:_MAX_SESSION_ID_LEN - 13]}_{digest}"
     return decisions_dir() / f"decisions-{safe}.jsonl"
 
 
@@ -101,10 +108,15 @@ def record_decision(session_id: str, prompt_preview: str, source: str,
         prev = read_recent(session_id, 1)
         prev_keys = prev[0].injected_keys if prev else []
         prev_set, cur_set = set(prev_keys), set(injected_keys)
+        clean_preview = " ".join(prompt_preview.split())
+        try:
+            clean_preview = redact_secrets(clean_preview, load_config().secret_patterns)
+        except Exception:
+            pass
         rec = DecisionRecord(
             ts=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             session_id=session_id,
-            prompt_preview=" ".join(prompt_preview.split()),
+            prompt_preview=clean_preview,
             source=source,
             injected_keys=list(injected_keys),
             working_set_size=len(injected_keys),

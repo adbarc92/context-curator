@@ -32,5 +32,6 @@ def capture_tool_result(store: Store, *, session_id: str, tool_name: str, conten
         content = content[:max_content] + "\n…[truncated]"
     key = f"session:{session_id}:tool:{suffix}"
     tags = [tool_name.lower(), *entity_tags(entities or ())]
-    store.store(key, content, tags=tags, source=f"tool:{tool_name}", ttl_s=ttl_s)
+    store.store(key, content, tags=tags, source=f"tool:{tool_name}",
+                provenance=session_id or "unknown-session", ttl_s=ttl_s)
     return key

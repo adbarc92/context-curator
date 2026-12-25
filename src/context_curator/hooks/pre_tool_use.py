@@ -2,15 +2,166 @@
 inputs (exit 2); never opens the store; fails open with a distinct marker on crash."""
 from __future__ import annotations
 
+import os
 import re
+import shlex
 
 from context_curator.guard.config import load_config
 from context_curator.guard.paths import is_sensitive_path
 from context_curator.guard.secrets import scan_secrets
 from context_curator.hooks._io import ALERT, HookResult, log, run_hook
 
-_REDIRECT = re.compile(r"(?:>>?|\btee\b)\s*(\S+)")
-_GUARDED = {"Write", "Edit", "MultiEdit", "Bash"}
+_REDIRECT_FALLBACK = re.compile(
+    r"""(?:>>|>\||>|<>|\btee\b(?:\s+-\S+)*)\s*(?:"([^"]+)"|'([^']+)'|([^\s;|&<>'"]+))"""
+)
+_REDIR_OPS = {">", ">>", ">|", "<>", "&>", "&>>"}
+_SEP_OPS = {"|", "||", "&&", ";", "&", "\n"}
+_WRAPPER_CMDS = {"sudo", "env", "command", "builtin"}
+_GUARDED = {"Write", "Edit", "MultiEdit", "NotebookEdit", "Bash"}
+
+
+def _segment_write_targets(seg: list[str]) -> list[str]:
+    """Extract file write targets from a single parsed shell command segment."""
+    targets: list[str] = []
+    # 1) Redirections anywhere in the segment (e.g. `> ".env"`, `>> .ssh/authorized_keys`)
+    cleaned: list[str] = []
+    i = 0
+    while i < len(seg):
+        tok = seg[i]
+        if tok in _REDIR_OPS:
+            if i + 1 < len(seg) and seg[i + 1] not in _SEP_OPS and not seg[i + 1].startswith("&"):
+                targets.append(seg[i + 1])
+                i += 2
+                continue
+        elif tok in {"<", "<<", "<<<"}:
+            i += 2
+            continue
+        cleaned.append(tok)
+        i += 1
+
+    # Skip leading env assignments (`FOO=bar`) and wrapper commands (`sudo`, `env`, `command`)
+    idx = 0
+    while idx < len(cleaned):
+        t = cleaned[idx]
+        if "=" in t and not t.startswith("-") and not t.startswith("/"):
+            idx += 1
+            continue
+        if t in _WRAPPER_CMDS:
+            idx += 1
+            while idx < len(cleaned) and cleaned[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+    if idx >= len(cleaned):
+        return targets
+
+    cmd = os.path.basename(cleaned[idx])
+    args = cleaned[idx + 1:]
+
+    if cmd == "tee":
+        after_dd = False
+        for a in args:
+            if not after_dd and a == "--":
+                after_dd = True
+                continue
+            if not after_dd and a.startswith("-") and a != "-":
+                continue
+            if a and a != "-":
+                targets.append(a)
+    elif cmd in {"cp", "mv"}:
+        target_dir: str | None = None
+        operands: list[str] = []
+        after_dd = False
+        j = 0
+        while j < len(args):
+            a = args[j]
+            if not after_dd and a == "--":
+                after_dd = True
+            elif not after_dd and a in {"-t", "--target-directory"} and j + 1 < len(args):
+                target_dir = args[j + 1]
+                j += 1
+            elif not after_dd and a.startswith("--target-directory="):
+                target_dir = a.split("=", 1)[1]
+            elif not after_dd and a in {"-S", "--suffix"} and j + 1 < len(args):
+                j += 1
+            elif not after_dd and a.startswith("-"):
+                pass
+            else:
+                operands.append(a)
+            j += 1
+        if target_dir:
+            targets.append(target_dir)
+            for op in operands:
+                targets.append(f"{target_dir.rstrip('/')}/{os.path.basename(op)}")
+        elif len(operands) >= 2:
+            dest = operands[-1]
+            targets.append(dest)
+            if dest.endswith("/") or dest.endswith("\\") or os.path.isdir(dest):
+                dest_base = dest.rstrip("/\\")
+                for op in operands[:-1]:
+                    targets.append(f"{dest_base}/{os.path.basename(op)}")
+    elif cmd == "sed":
+        in_place = False
+        has_expr_flag = False
+        positionals: list[str] = []
+        after_dd = False
+        j = 0
+        while j < len(args):
+            a = args[j]
+            if not after_dd and a == "--":
+                after_dd = True
+            elif not after_dd and (a == "--in-place" or a.startswith("--in-place=")):
+                in_place = True
+            elif not after_dd and a.startswith("-i"):
+                in_place = True
+                # BSD/macOS `sed -i '' 's/a/b/' file`: consume empty backup suffix if present
+                if a == "-i" and j + 1 < len(args) and args[j + 1] == "":
+                    j += 1
+            elif not after_dd and a in {"-e", "-f", "--expression", "--file"}:
+                has_expr_flag = True
+                j += 1
+            elif not after_dd and (
+                a.startswith("--expression=") or a.startswith("--file=")
+                or a.startswith("-e") or a.startswith("-f")
+            ):
+                has_expr_flag = True
+            elif not after_dd and a.startswith("-"):
+                if "i" in a[1:] and not a.startswith("--"):
+                    in_place = True
+            else:
+                positionals.append(a)
+            j += 1
+        if in_place:
+            files = positionals if has_expr_flag else positionals[1:]
+            targets.extend(f for f in files if f)
+    return targets
+
+
+def _extract_bash_write_targets(cmd: str) -> list[str]:
+    """Extract potential file-write targets from a Bash command (redirects, tee, cp/mv, sed -i)."""
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+        lex.whitespace_split = False
+        tokens = list(lex)
+    except ValueError:
+        # Unmatched quotes: fall back to quote-stripping regex for redirects/tee
+        return [
+            next(g for g in m.groups() if g is not None)
+            for m in _REDIRECT_FALLBACK.finditer(cmd)
+        ]
+
+    targets: list[str] = []
+    seg: list[str] = []
+    for tok in tokens:
+        if tok in _SEP_OPS:
+            if seg:
+                targets.extend(_segment_write_targets(seg))
+                seg = []
+        else:
+            seg.append(tok)
+    if seg:
+        targets.extend(_segment_write_targets(seg))
+    return targets
 
 
 def _paths_and_texts(tool_name: str, ti: dict) -> tuple[list[str], list[str]]:
@@ -22,9 +173,12 @@ def _paths_and_texts(tool_name: str, ti: dict) -> tuple[list[str], list[str]]:
     if tool_name == "MultiEdit":
         texts = [e.get("new_string", "") for e in ti.get("edits", []) if isinstance(e, dict)]
         return ([ti.get("file_path", "")], texts)
+    if tool_name == "NotebookEdit":
+        path = ti.get("notebook_path") or ti.get("file_path") or ""
+        return ([path], [ti.get("new_source", "")])
     if tool_name == "Bash":
         cmd = ti.get("command") or ""
-        return (_REDIRECT.findall(cmd), [cmd])   # path = redirect targets only
+        return (_extract_bash_write_targets(cmd), [cmd])
     return ([], [])
 
 

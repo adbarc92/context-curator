@@ -72,6 +72,7 @@ def _sqlite(tmp_path):
 
 def test_ups_curator_up_uses_keys_in_rank_order(tmp_path, monkeypatch):
     from context_curator.hooks import user_prompt_submit as ups
+    monkeypatch.setattr(ups.config, "CURATOR_ONLOAD_ENABLED", True)
     s = _sqlite(tmp_path)
     s.store("session:x:tool:a", "alpha alpha")
     s.store("session:x:tool:b", "beta beta")          # b is NEWER -> all_live_chunks = [b, a]
@@ -87,6 +88,7 @@ def test_ups_curator_up_uses_keys_in_rank_order(tmp_path, monkeypatch):
 def test_ups_curator_down_falls_back_to_stickiness_and_spawns(tmp_path, monkeypatch, capsys):
     from context_curator.curator.client import CuratorUnavailable
     from context_curator.hooks import user_prompt_submit as ups
+    monkeypatch.setattr(ups.config, "CURATOR_ONLOAD_ENABLED", True)
     s = _sqlite(tmp_path)
     s.store("session:x:tool:a", "alpha")
 
@@ -105,6 +107,7 @@ def test_ups_curator_down_falls_back_to_stickiness_and_spawns(tmp_path, monkeypa
 def test_ups_warming_falls_back_without_spawn(tmp_path, monkeypatch):
     from context_curator.curator.client import CuratorUnavailable
     from context_curator.hooks import user_prompt_submit as ups
+    monkeypatch.setattr(ups.config, "CURATOR_ONLOAD_ENABLED", True)
     s = _sqlite(tmp_path)
     s.store("session:x:tool:a", "alpha")
 
@@ -116,6 +119,21 @@ def test_ups_warming_falls_back_without_spawn(tmp_path, monkeypatch):
     monkeypatch.setattr(ups.runtime, "spawn_detached", lambda db: spawned.setdefault("yes", True))
     ups.handle({"prompt": "anything"}, s)
     assert spawned.get("yes") is None                            # warming -> NO respawn
+
+
+def test_ups_dark_default_skips_curator_ipc_and_spawn(tmp_path, monkeypatch):
+    from context_curator.hooks import user_prompt_submit as ups
+    monkeypatch.setattr(ups.config, "CURATOR_ONLOAD_ENABLED", False)
+    s = _sqlite(tmp_path)
+    s.store("session:x:tool:a", "alpha")
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("dark curator must skip IPC and daemon spawn")
+
+    monkeypatch.setattr(ups.client, "request_onload", forbid)
+    monkeypatch.setattr(ups.runtime, "spawn_detached", forbid)
+    r = ups.handle({"prompt": "anything", "hook_event_name": "UserPromptSubmit"}, s)
+    assert "session:x:tool:a" in (r.additional_context or "")
 
 
 def test_ups_empty_prompt_no_injection(tmp_path, capsys):

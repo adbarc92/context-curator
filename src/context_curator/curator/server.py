@@ -14,30 +14,45 @@ from context_curator.embeddings import Embedder, FastEmbedEmbedder, HashingEmbed
 from context_curator.models import utcnow_iso
 from context_curator.store.sqlite_store import SqliteStore
 
+MAX_LINE_BYTES = 65_536
+
+
+def _readline_bounded(f, max_bytes: int = MAX_LINE_BYTES) -> bytes:
+    line = f.readline(max_bytes + 1)
+    if len(line) > max_bytes:
+        raise ValueError("line exceeds maximum length")
+    return line
+
 
 def make_embedder() -> Embedder:
     return HashingEmbedder() if config.CURATOR_EMBEDDER == "hashing" else FastEmbedEmbedder()
 
 
 def serve_connection(conn: socket.socket, token: str, read_store, embedder: Embedder) -> None:
-    """One connection: hello -> proof -> {onload|ping}. The SERVER proves token-knowledge so the
-    client trusts us; we accept any reader of our 0600-file's token (same-user). Reject a missing
-    hello (no proof -> the client won't send a prompt anyway)."""
+    """One connection: mutual-auth hello -> proof -> {onload|ping}.
+    Client proves token knowledge via HMAC over `nonce` (`client_proof`); server proves token
+    knowledge via domain-separated HMAC (`proof`). Rejects unauthenticated or oversized lines."""
     try:
         conn.settimeout(config.REQUEST_DEADLINE_S * 4)
         f = conn.makefile("rwb")
-        first = f.readline()
+        first = _readline_bounded(f)
         if not first:
             return
         msg = json.loads(first)
-        if msg.get("op") != "hello" or "nonce" not in msg:
+        nonce = msg.get("nonce")
+        if msg.get("op") != "hello" or not isinstance(nonce, str) or not nonce:
             f.write((json.dumps({"ok": False, "error": "handshake"}) + "\n").encode())
             f.flush()
             return
-        proof = runtime.make_proof(token, msg["nonce"])
+        if not runtime.verify_client_proof(token, nonce, msg.get("client_proof", "")):
+            f.write((json.dumps({"ok": False, "error": "unauthorized"}) + "\n").encode())
+            f.flush()
+            return
+        proof = runtime.make_proof(token, nonce)
         f.write((json.dumps({"server": "context-curator", "proof": proof}) + "\n").encode())
         f.flush()
-        req = json.loads(f.readline() or "{}")
+        req_line = _readline_bounded(f)
+        req = json.loads(req_line or "{}")
         op = req.get("op")
         if op == "ping":
             resp = {"ok": True}
@@ -48,7 +63,7 @@ def serve_connection(conn: socket.socket, token: str, read_store, embedder: Embe
         f.write((json.dumps(resp) + "\n").encode())
         f.flush()
     except (OSError, ValueError):
-        pass                                        # client bailed / malformed JSON -> drop conn
+        pass                                        # client bailed / malformed / oversized -> drop
     except Exception:                               # a handler bug must NOT kill the accept loop
         if config.CURATOR_DEBUG:
             traceback.print_exc()
@@ -84,8 +99,9 @@ def run(db_path: str) -> int:
         runtime.remove_runtime(rt)                        # crash-cleanup: no frozen warming file
         runtime.release_lock(lock)
         return 1
-    read_store = SqliteStore(db_path=db_path, embedder=embedder)
-    write_store = SqliteStore(db_path=db_path, embedder=embedder)
+    allowed_prefix = os.environ.get("CC_ALLOWED_PREFIX") or None
+    read_store = SqliteStore(db_path=db_path, embedder=embedder, allowed_prefix=allowed_prefix)
+    write_store = SqliteStore(db_path=db_path, embedder=embedder, allowed_prefix=allowed_prefix)
     reconcile.migrate_wrong_dim_once(write_store, dim=embedder.dim)
     runtime.write_runtime(rt, {"state": "ready", **base})
     stop = threading.Event()
