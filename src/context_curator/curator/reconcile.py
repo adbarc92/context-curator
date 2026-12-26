@@ -73,11 +73,15 @@ def reconcile_once(store: SqliteStore, embedder: Embedder, *, batch: int) -> int
                 "SELECT key, content, seq FROM chunks WHERE embedding IS NULL LIMIT ?", (batch,)
             ).fetchall()
         else:
+            # Exact prefix match, not LIKE: LIKE is ASCII case-insensitive, so `proj:A` rows could
+            # fill every LIMIT-ed batch for scope `proj:a` and starve its own rows forever.
+            child_prefix = prefix + ":"
             raw_rows = conn.execute(
                 "SELECT key, content, seq FROM chunks WHERE embedding IS NULL "
-                "AND (key = ? OR key LIKE ? ESCAPE '\\') LIMIT ?",
-                (prefix, _escape_like(prefix) + ":%", batch),
+                "AND (key = ? OR substr(key, 1, ?) = ?) LIMIT ?",
+                (prefix, len(child_prefix), child_prefix, batch),
             ).fetchall()
+            # Defence-in-depth: re-check scope in Python.
             rows = [r for r in raw_rows if is_within_scope(r["key"], prefix)]
     if not rows:
         return 0

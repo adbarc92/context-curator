@@ -56,7 +56,13 @@ export function parity({ root, config, gates, forms, outcomes = null, workflowsT
     for (const row of f.gates) {
       const g = registry.get(row.id);
       if (!g) failures.push(`form ${f.name}: gate ${row.id} is not in gates.json`);
-      else if (row.mode.toLowerCase() !== g.mode) failures.push(`form ${f.name}: gate ${row.id} has mode ${row.mode || '(none)'} but gates.json says ${g.mode}`);
+      else {
+        if (g.form !== f.name) failures.push(`form ${f.name}: gate ${row.id} belongs to form ${g.form ?? '(none)'} in gates.json`);
+        if (row.mode.toLowerCase() !== g.mode) failures.push(`form ${f.name}: gate ${row.id} has mode ${row.mode || '(none)'} but gates.json says ${g.mode}`);
+        const rowGuards = [...new Set(row.guards ?? [])].sort().join(',');
+        const regGuards = [...new Set(g.guards ?? [])].sort().join(',');
+        if (rowGuards !== regGuards) failures.push(`form ${f.name}: gate ${row.id} guards [${rowGuards}] disagree with gates.json [${regGuards}]`);
+      }
     }
     for (const g of own) if (!f.gates.some((row) => row.id === g.id)) failures.push(`gate ${g.id}: form ${f.name} does not list it in its Gates table`);
     for (const inv of f.invariants) {

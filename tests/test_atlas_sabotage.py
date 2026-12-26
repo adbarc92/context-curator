@@ -52,6 +52,21 @@ def _run_gate_cmd(cmd: str, cwd: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _assert_sabotage_caught(gate_id: str, repo: Path, mutate) -> None:
+    cmd = _gate_check(gate_id)
+    clean = _run_gate_cmd(cmd, repo)
+    assert clean.returncode == 0, (
+        f"{gate_id} clean baseline MUST pass before sabotage!\n"
+        f"STDOUT:\n{clean.stdout}\nSTDERR:\n{clean.stderr}"
+    )
+    mutate()
+    r = _run_gate_cmd(cmd, repo)
+    assert r.returncode == 1 and "FAILED" in r.stdout, (
+        f"{gate_id} MUST fail with a pytest assertion failure (exit 1 + FAILED) on sabotage, "
+        f"got exit {r.returncode}!\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
+    )
+
+
 def test_sabotage_tenant_scope_gate(tmp_path):
     repo = _stage_copy(tmp_path)
     target = repo / "src" / "context_curator" / "store" / "sqlite_store.py"
@@ -61,15 +76,13 @@ def test_sabotage_tenant_scope_gate(tmp_path):
         "            raise PermissionError("
     )
     assert needle in src, "sabotage anchor missing in sqlite_store.py"
-    # Sabotage: disable write-scope enforcement in SqliteStore.store()
-    target.write_text(
-        src.replace(needle, "        if False:\n            raise PermissionError(", 1),
-        encoding="utf-8",
-    )
-    r = _run_gate_cmd(_gate_check("tenant-scope.G1"), repo)
-    assert r.returncode != 0, (
-        f"tenant-scope.G1 MUST fail on write-scope sabotage!\n"
-        f"STDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
+    _assert_sabotage_caught(
+        "tenant-scope.G1",
+        repo,
+        lambda: target.write_text(
+            src.replace(needle, "        if False:\n            raise PermissionError(", 1),
+            encoding="utf-8",
+        ),
     )
 
 
@@ -79,12 +92,10 @@ def test_sabotage_pretool_guard_gate(tmp_path):
     src = target.read_text(encoding="utf-8")
     needle = 'real = os.path.realpath(expanded).replace("\\\\", "/")'
     assert needle in src, "sabotage anchor missing in guard/paths.py"
-    # Sabotage: disable symlink realpath resolution so symlink->.env bypasses the guard
-    target.write_text(src.replace(needle, "real = norm", 1), encoding="utf-8")
-    r = _run_gate_cmd(_gate_check("pretool-guard-and-hooks.G1"), repo)
-    assert r.returncode != 0, (
-        f"pretool-guard-and-hooks.G1 MUST fail on symlink-realpath sabotage!\n"
-        f"STDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
+    _assert_sabotage_caught(
+        "pretool-guard-and-hooks.G1",
+        repo,
+        lambda: target.write_text(src.replace(needle, "real = norm", 1), encoding="utf-8"),
     )
 
 
@@ -94,10 +105,10 @@ def test_sabotage_ranking_bm25_gate(tmp_path):
     src = target.read_text(encoding="utf-8")
     needle = "        out[key] = s"
     assert needle in src, "sabotage anchor missing in bm25.py"
-    # Sabotage: perturb BM25 score by 1e-12 to break IEEE-754 bit-identity
-    target.write_text(src.replace(needle, "        out[key] = s + 1e-12", 1), encoding="utf-8")
-    r = _run_gate_cmd(_gate_check("ranking-and-bm25-identity.G1"), repo)
-    assert r.returncode != 0, (
-        f"ranking-and-bm25-identity.G1 MUST fail on BM25 bit-identity sabotage!\n"
-        f"STDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
+    _assert_sabotage_caught(
+        "ranking-and-bm25-identity.G1",
+        repo,
+        lambda: target.write_text(
+            src.replace(needle, "        out[key] = s + 1e-12", 1), encoding="utf-8"
+        ),
     )

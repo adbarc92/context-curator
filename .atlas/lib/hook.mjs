@@ -124,6 +124,11 @@ export function stopDuty(root, env, id, config) {
   if (!baseline) return null;
   const changes = changedSince(root, baseline.head);
   const changed = new Set(changes.flatMap((c) => (c.oldPath ? [c.path, c.oldPath] : [c.path])));
+  for (const p of baseline.dirty ?? []) {
+    if (changed.has(p) && readAt(root, null, p) === baselineText(root, env, id, baseline, p)) {
+      changed.delete(p);
+    }
+  }
 
   // Baseline: the tree at baseline HEAD, with files dirty at baseline overlaid and files already deleted removed.
   const baseOverlay = {};
