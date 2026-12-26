@@ -1,0 +1,17 @@
+# ContextCurator — Status
+
+Updated: 2026-12-26 · Branch: `feat/surge-ab6-v2` (from `feat/w7-hardening` `4633eab`, base `5ad834f`, `v0.0.2`)
+
+## Current State
+- **M0–M7 shipped (`v0.0.2`):** SQLite-backed MCP server (`cc-mcp`), five Claude Code hooks (`cc-hook-*` as Windows `gui-scripts`), guardrails, decision log (`cc-inspect`), statusline (`cc-statusline`), and plugin manifests.
+- **Live onload ranker (Track A, PR #17):** Refetch stickiness with bit-identical BM25 tie-break (`onload/stickiness.py`, `bm25.py`). Semantic/bge curator remains dark by default (`CC_CURATOR_ONLOAD=0`).
+- **Surge Wave AB6 hardening & perf-audit (`feat/surge-ab6-v2`):**
+  - **Guardrail & hook hardening:** `_split_punct_token()` splits `shlex` compound punctuation (`\n\n`, `&&\n`, `;\n`, `)>`, `;>`, `&&>`, `)|`, `);`), handles `>&` + fd-dup (`>&2`, `2>&1`, `2>/dev/null`) + `_REDIRECT_FALLBACK` (`&>>`, `&>`, `>&`), and safely tolerates non-dict/null `tool_input`; JSON-key & JSON-escaped quote secret detection (`(?:\\?['"])?`) + `@lru_cache` compiled regexes; Windows trailing space/dot stripping in `is_sensitive_path`; single-pass bounded redaction on `CAPTURE_MAX_CONTENT + 1024` before truncation while preserving `\n…[truncated]` (`post_tool_use` & `subagent_stop`); full ancestor symlink-escape + Windows sandbox `_resolve_existing` check in `subagent_stop`; `_io.read_event()` dict guard + `SqliteStore.close()` in `finally`; `decision_log` fallback to `DEFAULT_SECRET_PATTERNS` + symlink checks + `_tail_lines(..., 0) == []`.
+  - **Curator & concurrency hardening:** `SqliteStore` serialized via `threading.RLock()` + cold-start WAL retry + clean v2/v3 -> v4 schema migration (`PRAGMA table_info` + `"duplicate column name"` guard); `reconcile_once` `WHERE key=? AND seq=? AND content=? AND embedding IS NULL` closes `evict`+re-`store` `seq` reuse races; `migrate_wrong_dim_once` tolerates corrupt embedding JSON; `server.run()` creates parent dir before lock, allocates `srv` inside `try:`, closes stores/sockets/runtime/lock in unified `finally`, and uses `SHUT_WR` before `conn.close()` (fixes Windows loopback `WinError 10053`); `runtime.discover()` validates `pid` and `started_at` types; cached `kernel32` + `SYNCHRONIZE`/`WaitForSingleObject` in `pid_alive()`.
+  - **Hot-path perf (`perf-audit`):** Schema v4 covering index `idx_chunks_onload` (`dl`, `content_len`) + WAL MVCC read-snapshot `stickiness_onload()` with bucket-pruned lazy `content` fetch + C-level `set.intersection` df/tf + lazy exact-BM25 tail spillover (zero write-amplification inverted index; `oversized_store` 6,000-chunk suite runs in `16.71 s`; `ups_short = 127.05 ms`, `ups_long_3000w = 227.33 ms` vs `593.78 ms` raw BM25, `post_tool_use = 0.83 ms/write`, `pid_alive = 8.3 µs`).
+  - **Verification:** `ruff` 0 errors, full `pytest` 100% pass (501 passed, 4 skipped, 0 failed incl. 25+ AB6/M3 tests & Atlas sabotage), Atlas v2 `map` (11 modules, 0 unmapped) / `lint: ok` / `gates run` (3/3) / `parity` (`E0`, ratio `0.67`) / `formchange: ok`.
+
+## Open / Next
+- **Morning sweep:** Cross-family review + push + PR for `feat/surge-ab6-v2` (`docs/PR-READY-surge-ab6-context-curator.md`).
+- **Track A confirmatory eval:** Collect >= 45 harvestable main-session transcripts into `src/context_curator/eval/fixtures/_real_local/` and run `uv run python -m context_curator.eval.stickiness`.
+- **Atlas promotion:** After >= 10 clean shadow runs, owner reviews ledger via `node .atlas/atlas.mjs gates status` and promotes gates/checks from `shadow` to `block`.

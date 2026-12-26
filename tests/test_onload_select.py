@@ -141,3 +141,25 @@ def test_identical_content_is_injected_once_and_the_slot_goes_to_the_next_chunk(
     assert len(out) == 2
     assert len({c.content for c in out}) == 2
     assert out[0].key == "read3"
+
+
+def test_sqlite_stickiness_onload_matches_stickiness_select_on_tail_spillover(tmp_path):
+    from context_curator.embeddings import NullEmbedder
+    from context_curator.onload.select import stickiness_select
+    from context_curator.store.sqlite_store import SqliteStore
+
+    store = SqliteStore(str(tmp_path / "spill.db"), NullEmbedder())
+    try:
+        # 50 chunks in bucket 0: 36 identical high-scoring head chunks + 14 distinct tail chunks.
+        for i in range(36):
+            store.store(f"session:s:tool:dup{i}", "alpha beta gamma delta epsilon")
+        for i in range(14):
+            store.store(f"session:s:tool:tail{i}", f"alpha token{i} extra{i % 3}")
+        long_prompt = " ".join(["alpha", "beta", "gamma", "delta", "epsilon"] * 45 + ["token7"])
+        ref = stickiness_select(
+            long_prompt, store.live_chunks_for_onload(500_000), k=5, token_budget=5000
+        )
+        fast = store.stickiness_onload(long_prompt, k=5, token_budget=5000, pool_chars=500_000)
+        assert [c.key for c in fast] == [c.key for c in ref]
+    finally:
+        store.close()

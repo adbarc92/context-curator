@@ -26,3 +26,15 @@ def is_within_scope(key: str, allowed_prefix: str | None) -> bool:
     if allowed_prefix is None:
         return True
     return key == allowed_prefix or key.startswith(allowed_prefix + ":")
+
+
+def scoped_capture_key(store: object, key: str) -> str:
+    """Namespace a generated capture key under `store`'s tenant scope (`<prefix>:<key>`).
+
+    Reads the scope off the store that will enforce it, so the key and the check cannot disagree.
+    Unscoped stores, and keys already inside the scope, get `key` back unchanged.
+    """
+    prefix: str | None = getattr(store, "_allowed_prefix", None)
+    if is_within_scope(key, prefix):
+        return key
+    return f"{prefix}:{key}"

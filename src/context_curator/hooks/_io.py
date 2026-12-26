@@ -4,14 +4,14 @@ emits a distinct marker so a fail-open bypass is visible."""
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from context_curator.embeddings import NullEmbedder
-from context_curator.store.interface import Store
-from context_curator.store.paths import resolve_db_path
-from context_curator.store.sqlite_store import SqliteStore, sweep_expired
+if TYPE_CHECKING:
+    from context_curator.store.interface import Store
 
 ALERT = "[context-curator GUARD-FAILOPEN]"   # distinct, greppable marker
 
@@ -29,14 +29,22 @@ def log(msg: str) -> None:
 
 def read_event() -> dict:
     try:
-        return json.load(sys.stdin)
+        data = json.load(sys.stdin)
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
 def open_store() -> Store:
-    store = SqliteStore(db_path=resolve_db_path(), embedder=NullEmbedder())
-    log(f"context-curator: capture DB = {resolve_db_path()}")
+    # Lazy imports keep PreToolUse (`needs_store=False`) off pydantic/sqlite3 cold-start cost.
+    from context_curator.embeddings import NullEmbedder
+    from context_curator.store.paths import resolve_db_path
+    from context_curator.store.sqlite_store import SqliteStore, sweep_expired
+
+    db_path = resolve_db_path()
+    allowed_prefix = os.environ.get("CC_ALLOWED_PREFIX") or None
+    store = SqliteStore(db_path=db_path, embedder=NullEmbedder(), allowed_prefix=allowed_prefix)
+    log(f"context-curator: capture DB = {db_path}")
     try:
         sweep_expired(store)
     except Exception as e:        # sweep is best-effort
@@ -56,10 +64,12 @@ def _emit_inject(event: dict, text: str) -> None:
 
 def run_hook(handler: Callable[..., HookResult], *, needs_store: bool,
              fail_label: str = "capture") -> None:
+    store = None
     try:
         event = read_event()
         if needs_store:
-            result = handler(event, open_store())
+            store = open_store()
+            result = handler(event, store)
         else:
             result = handler(event)
     except Exception as e:        # FAIL-OPEN
@@ -69,6 +79,14 @@ def run_hook(handler: Callable[..., HookResult], *, needs_store: bool,
             log(f"context-curator: {fail_label} failed: {e}")
         sys.exit(0)
         return
+    finally:
+        if store is not None:
+            close_fn = getattr(store, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
     # inject ONLY on allow (exit 0): a blocking hook must not also write to stdout (design §3.4)
     if result.exit_code == 0 and result.additional_context is not None:
         _emit_inject(event, result.additional_context)

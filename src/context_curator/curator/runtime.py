@@ -9,6 +9,8 @@ import os
 import secrets
 import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,22 +28,67 @@ def make_proof(token: str, nonce: str) -> str:
 
 
 def verify_proof(token: str, nonce: str, proof: str) -> bool:
-    return hmac.compare_digest(make_proof(token, nonce), proof or "")
+    if not isinstance(proof, str):
+        return False
+    return hmac.compare_digest(make_proof(token, nonce), proof)
+
+
+def make_client_proof(token: str, nonce: str) -> str:
+    """Domain-separated client proof for mutual auth so a server proof cannot be reflected."""
+    return hmac.new(
+        token.encode("utf-8"), b"client:" + nonce.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def verify_client_proof(token: str, nonce: str, proof: str) -> bool:
+    if not isinstance(proof, str):
+        return False
+    return hmac.compare_digest(make_client_proof(token, nonce), proof)
 
 
 def write_runtime(path: Path, info: dict) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(info), encoding="utf-8")
+    payload = json.dumps(info).encode("utf-8")
+    # NamedTemporaryFile uses O_CREAT|O_EXCL|O_NOFOLLOW with 0o600 on POSIX (no symlink follow or
+    # pre-existing mode race), then os.replace atomically publishes it.
+    fd_file = tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=str(path.parent),
+        prefix=".curator.",
+        suffix=".tmp",
+        delete=False,
+    )
+    tmp_path = Path(fd_file.name)
     try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, path)                      # atomic publish
+        try:
+            fd_file.write(payload)
+            fd_file.flush()
+        finally:
+            fd_file.close()
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+        for attempt in range(6):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 5:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def read_runtime(path: Path) -> dict | None:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
 
@@ -53,21 +100,47 @@ def remove_runtime(path: Path) -> None:
         pass
 
 
+_KERNEL32 = None
+
+
+def _get_kernel32():
+    global _KERNEL32
+    if _KERNEL32 is None:
+        import ctypes
+
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k.OpenProcess.restype = ctypes.c_void_p
+        k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k.WaitForSingleObject.restype = ctypes.c_uint32
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        k.CloseHandle.restype = ctypes.c_int
+        _KERNEL32 = k
+    return _KERNEL32
+
+
 def pid_alive(pid: int) -> bool:
-    if pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if os.name == "nt":
+        if pid > 0xFFFFFFFF:
+            return False
+        import ctypes
+
+        SYNCHRONIZE = 0x00100000
+        WAIT_TIMEOUT = 0x00000102
+        ERROR_ACCESS_DENIED = 5
+
+        kernel32 = _get_kernel32()
+        handle = kernel32.OpenProcess(SYNCHRONIZE, 0, int(pid))
+        if not handle:
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
         try:
-            out = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                creationflags=subprocess.CREATE_NO_WINDOW,   # no flashing console window
-            )
-        except subprocess.TimeoutExpired:
-            return True             # can't check in time -> assume alive (avoid spurious respawn)
-        return str(pid) in out.stdout
+            # WaitForSingleObject(0) == WAIT_TIMEOUT iff process is still running
+            # (immune to GetExitCodeProcess == STILL_ACTIVE(259) false positive).
+            return kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -102,7 +175,17 @@ def discover(
         return Discovery("ready", info, respawn=False)
     if state in ("warming", "provisioning"):
         deadline = deadlines.get(state, 0)
-        if alive(int(info.get("pid", 0))) and age_s(info.get("started_at", "")) < deadline:
+        raw_pid = info.get("pid", 0)
+        if isinstance(raw_pid, bool):
+            return Discovery(state, info, respawn=True)
+        try:
+            pid = int(raw_pid)
+        except (ValueError, TypeError):
+            return Discovery(state, info, respawn=True)
+        started_at = info.get("started_at", "")
+        if not isinstance(started_at, str):
+            return Discovery(state, info, respawn=True)
+        if alive(pid) and age_s(started_at) < deadline:
             return Discovery(state, info, respawn=False)
     return Discovery(state, info, respawn=True)        # stale/dead/unknown -> respawn
 

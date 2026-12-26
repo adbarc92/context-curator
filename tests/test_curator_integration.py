@@ -48,7 +48,11 @@ def test_curator_lifecycle_and_handshake(tmp_path):
         s = socket.create_connection(("127.0.0.1", info["port"]), timeout=2)
         f = s.makefile("rwb")
         nonce = runtime.new_nonce()
-        f.write((json.dumps({"op": "hello", "nonce": nonce}) + "\n").encode())
+        client_proof = runtime.make_client_proof(info["token"], nonce)
+        f.write(
+            (json.dumps({"op": "hello", "nonce": nonce, "client_proof": client_proof}) + "\n")
+            .encode()
+        )
         f.flush()
         banner = json.loads(f.readline())
         assert runtime.verify_proof(info["token"], nonce, banner["proof"])

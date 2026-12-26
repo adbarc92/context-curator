@@ -46,6 +46,12 @@ class Store(ABC):
         """ALL non-expired chunks in recency order (seq DESC), scope-enforced, with NO
         k/token_budget/tag truncation. The policy's full candidate source (DESIGN §6)."""
 
+    def live_chunks_for_onload(self, pool_chars: int) -> list[Chunk]:
+        """Newest-first live chunks up to `pool_chars` of content for the stickiness onload hot
+        path. Implementations may project out embeddings and stop streaming once `pool_chars` is
+        reached; default delegates to `all_live_chunks()`."""
+        return self.all_live_chunks()
+
     @abstractmethod
     def list(self, prefix: str) -> list[str]:
         """Enumerate keys under `prefix` (debug/inspection). Scope-constrained."""

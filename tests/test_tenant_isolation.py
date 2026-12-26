@@ -78,3 +78,58 @@ def test_all_live_chunks_scope_with_like_wildcard_in_prefix(tmp_path):
     scoped = SqliteStore(db_path=str(tmp_path / "cc.db"), embedder=HashingEmbedder(dim=32),
                          allowed_prefix="proj:my_app:tenant:t1")
     assert {c.key for c in scoped.all_live_chunks()} == {"proj:my_app:tenant:t1:doc"}
+
+
+def test_live_chunks_for_onload_scope_and_like_wildcards(tmp_path):
+    seed = SqliteStore(db_path=str(tmp_path / "cc.db"), embedder=HashingEmbedder(dim=32))
+    seed.store("proj:my_app:tenant:t1:doc", "mine")
+    seed.store("proj:my_app:tenant:t10:doc", "prefix-collision")
+    seed.store("proj:myXapp:tenant:t1:doc", "like-wildcard-leak")
+    seed.store("proj:my_app:tenant:t1:pin", "pinned", pin=True)
+    seed.close()
+    scoped = _scoped_store(tmp_path, "proj:my_app:tenant:t1")
+    try:
+        pool = scoped.live_chunks_for_onload(pool_chars=100_000)
+        assert [c.key for c in pool] == ["proj:my_app:tenant:t1:doc"]
+    finally:
+        scoped.close()
+
+
+def test_reconcile_respects_allowed_prefix(tmp_path):
+    from context_curator.curator import reconcile
+    from context_curator.embeddings import NullEmbedder
+
+    db = str(tmp_path / "rec.db")
+    seed = SqliteStore(db_path=db, embedder=NullEmbedder())
+    seed.store("proj:a:doc", "alpha")
+    seed.store("proj:b:doc", "beta")
+    seed.close()
+
+    scoped = SqliteStore(db_path=db, embedder=HashingEmbedder(dim=16), allowed_prefix="proj:a")
+    try:
+        n = reconcile.reconcile_once(scoped, HashingEmbedder(dim=16), batch=16)
+        assert n == 1
+    finally:
+        scoped.close()
+
+    chk = SqliteStore(db_path=db, embedder=NullEmbedder())
+    try:
+        assert chk.retrieve("proj:a:doc").embedding is not None
+        assert chk.retrieve("proj:b:doc").embedding is None  # untouched out-of-scope tenant
+    finally:
+        chk.close()
+
+
+def test_stickiness_onload_scope_and_like_wildcards(tmp_path):
+    seed = SqliteStore(db_path=str(tmp_path / "cc.db"), embedder=HashingEmbedder(dim=32))
+    seed.store("proj:my_app:tenant:t1:doc", "alpha beta gamma")
+    seed.store("proj:my_app:tenant:t10:doc", "alpha beta gamma")
+    seed.store("proj:myXapp:tenant:t1:doc", "alpha beta gamma")
+    seed.store("proj:my_app:tenant:t1:pin", "alpha beta gamma", pin=True)
+    seed.close()
+    scoped = _scoped_store(tmp_path, "proj:my_app:tenant:t1")
+    try:
+        out = scoped.stickiness_onload("alpha beta", k=10, token_budget=5000, pool_chars=100_000)
+        assert [c.key for c in out] == ["proj:my_app:tenant:t1:doc"]
+    finally:
+        scoped.close()
