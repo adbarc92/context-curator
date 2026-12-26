@@ -118,3 +118,18 @@ def test_reconcile_respects_allowed_prefix(tmp_path):
         assert chk.retrieve("proj:b:doc").embedding is None  # untouched out-of-scope tenant
     finally:
         chk.close()
+
+
+def test_stickiness_onload_scope_and_like_wildcards(tmp_path):
+    seed = SqliteStore(db_path=str(tmp_path / "cc.db"), embedder=HashingEmbedder(dim=32))
+    seed.store("proj:my_app:tenant:t1:doc", "alpha beta gamma")
+    seed.store("proj:my_app:tenant:t10:doc", "alpha beta gamma")
+    seed.store("proj:myXapp:tenant:t1:doc", "alpha beta gamma")
+    seed.store("proj:my_app:tenant:t1:pin", "alpha beta gamma", pin=True)
+    seed.close()
+    scoped = _scoped_store(tmp_path, "proj:my_app:tenant:t1")
+    try:
+        out = scoped.stickiness_onload("alpha beta", k=10, token_budget=5000, pool_chars=100_000)
+        assert [c.key for c in out] == ["proj:my_app:tenant:t1:doc"]
+    finally:
+        scoped.close()

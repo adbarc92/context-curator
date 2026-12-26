@@ -12,10 +12,12 @@ from context_curator.guard.secrets import scan_secrets
 from context_curator.hooks._io import ALERT, HookResult, log, run_hook
 
 _REDIRECT_FALLBACK = re.compile(
-    r"""(?:>>|>\||>|<>|\btee\b(?:\s+-\S+)*)\s*(?:"([^"]+)"|'([^']+)'|([^\s;|&<>'"]+))"""
+    r"""(?:&>>|&>|>&|>>|>\||>|<>|\btee\b(?:\s+-\S+)*)\s*(?:"([^"]+)"|'([^']+)'|([^\s;|&<>'"]+))"""
 )
-_REDIR_OPS = {">", ">>", ">|", "<>", "&>", "&>>"}
+_REDIR_OPS = {">", ">>", ">|", "<>", "&>", "&>>", ">&"}
 _SEP_OPS = {"|", "||", "&&", ";", "&", "\n", "(", ")", "{", "}"}
+_PUNCT_CHAR_SET = frozenset("();<>|&\n")
+_COMPOUND_OPS = ("<<<", "&>>", ">>", ">|", "<>", "&>", ">&", "&&", "||", "<<")
 _WRAPPER_VALUE_FLAGS: dict[str, set[str]] = {
     "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U"},
     "env": {"-u", "-C", "-S"},
@@ -31,14 +33,26 @@ def _segment_write_targets(seg: list[str]) -> list[str]:
     # 1) Redirections anywhere in the segment (e.g. `> ".env"`, `>> .ssh/authorized_keys`)
     cleaned: list[str] = []
     i = 0
+    _IN_REDIR_OPS = {"<", "<<", "<<<"}
+    _ALL_REDIR_OPS = _REDIR_OPS | _IN_REDIR_OPS
     while i < len(seg):
         tok = seg[i]
+        # Skip leading fd number immediately before a redirect operator (`2>/dev/null`, `2>&1`).
+        if tok.isdigit() and i + 1 < len(seg) and seg[i + 1] in _ALL_REDIR_OPS:
+            i += 1
+            continue
         if tok in _REDIR_OPS:
-            if i + 1 < len(seg) and seg[i + 1] not in _SEP_OPS and not seg[i + 1].startswith("&"):
-                targets.append(seg[i + 1])
+            if i + 1 < len(seg) and seg[i + 1] not in _SEP_OPS:
+                nxt = seg[i + 1]
+                # `>&2` / `>&-` is fd duplication/close; `>& file` is Bash stdout+stderr redirect.
+                is_fd_dup = tok == ">&" and (nxt == "-" or nxt.isdigit())
+                if not nxt.startswith("&") and not is_fd_dup:
+                    targets.append(nxt)
                 i += 2
                 continue
-        elif tok in {"<", "<<", "<<<"}:
+            i += 1
+            continue
+        elif tok in _IN_REDIR_OPS:
             i += 2
             continue
         cleaned.append(tok)
@@ -150,19 +164,46 @@ def _segment_write_targets(seg: list[str]) -> list[str]:
     return targets
 
 
+def _split_punct_token(tok: str) -> list[str]:
+    """Split shlex compound punctuation tokens (e.g. `&&\\n`, `)>`, `;>`, `\\n\\n`) into
+    individual shell operators so segment splitting and redirect detection cannot be bypassed."""
+    if not tok or not all(ch in _PUNCT_CHAR_SET for ch in tok):
+        return [tok]
+    out: list[str] = []
+    i = 0
+    n = len(tok)
+    while i < n:
+        matched = None
+        for op in _COMPOUND_OPS:
+            if tok.startswith(op, i):
+                matched = op
+                break
+        if matched is not None:
+            out.append(matched)
+            i += len(matched)
+        else:
+            out.append(tok[i])
+            i += 1
+    return out
+
+
 def _extract_bash_write_targets(cmd: str) -> list[str]:
     """Extract potential file-write targets from a Bash command (redirects, tee, cp/mv, sed -i)."""
     try:
         lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n")
         lex.whitespace = " \t\r"
         lex.whitespace_split = True
-        tokens = list(lex)
+        raw_tokens = list(lex)
     except ValueError:
         # Unmatched quotes: fall back to quote-stripping regex for redirects/tee
         return [
             next(g for g in m.groups() if g is not None)
             for m in _REDIRECT_FALLBACK.finditer(cmd)
         ]
+
+    tokens: list[str] = []
+    for raw_tok in raw_tokens:
+        tokens.extend(_split_punct_token(raw_tok))
 
     targets: list[str] = []
     seg: list[str] = []
@@ -178,27 +219,36 @@ def _extract_bash_write_targets(cmd: str) -> list[str]:
     return targets
 
 
+def _as_str(val: object) -> str:
+    return val if isinstance(val, str) else ""
+
+
 def _paths_and_texts(tool_name: str, ti: dict) -> tuple[list[str], list[str]]:
     """(sensitive-path candidates, secret-scan texts) per the §3.3 table."""
     if tool_name == "Write":
-        return ([ti.get("file_path", "")], [ti.get("content", "")])
+        return ([_as_str(ti.get("file_path"))], [_as_str(ti.get("content"))])
     if tool_name == "Edit":
-        return ([ti.get("file_path", "")], [ti.get("new_string", "")])
+        return ([_as_str(ti.get("file_path"))], [_as_str(ti.get("new_string"))])
     if tool_name == "MultiEdit":
-        texts = [e.get("new_string", "") for e in ti.get("edits", []) if isinstance(e, dict)]
-        return ([ti.get("file_path", "")], texts)
+        raw_edits = ti.get("edits")
+        edits = raw_edits if isinstance(raw_edits, list) else []
+        texts = [_as_str(e.get("new_string")) for e in edits if isinstance(e, dict)]
+        return ([_as_str(ti.get("file_path"))], texts)
     if tool_name == "NotebookEdit":
-        path = ti.get("notebook_path") or ti.get("file_path") or ""
-        return ([path], [ti.get("new_source", "")])
+        path = _as_str(ti.get("notebook_path")) or _as_str(ti.get("file_path"))
+        return ([path], [_as_str(ti.get("new_source"))])
     if tool_name == "Bash":
-        cmd = ti.get("command") or ""
+        cmd = _as_str(ti.get("command"))
         return (_extract_bash_write_targets(cmd), [cmd])
     return ([], [])
 
 
 def handle(event: dict) -> HookResult:
+    if not isinstance(event, dict):
+        return HookResult(0)
     tool_name = event.get("tool_name", "")
-    ti = event.get("tool_input") or {}
+    raw_ti = event.get("tool_input")
+    ti = raw_ti if isinstance(raw_ti, dict) else {}
     if tool_name not in _GUARDED:
         log(f"{ALERT} unhandled tool {tool_name!r}, allowing")
         return HookResult(0)

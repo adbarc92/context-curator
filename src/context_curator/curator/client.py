@@ -20,9 +20,11 @@ class CuratorUnavailable(Exception):
 def _iso_age_s(started_at: str) -> float:
     from datetime import UTC, datetime
 
+    if not isinstance(started_at, str) or not started_at:
+        return 1e9
     try:
         return (datetime.now(UTC) - datetime.fromisoformat(started_at)).total_seconds()
-    except ValueError:
+    except (ValueError, TypeError):
         return 1e9
 
 
@@ -83,6 +85,7 @@ def request_onload_at(
         return max(0.001, deadline - time.monotonic())
 
     s = None
+    f = None
     try:
         s = socket.create_connection((host, port), timeout=_to())
         s.settimeout(_to())
@@ -120,6 +123,11 @@ def request_onload_at(
     except (OSError, ValueError, TypeError, AttributeError) as e:
         raise CuratorUnavailable(str(e)) from e
     finally:
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
         if s is not None:
             try:
                 s.close()

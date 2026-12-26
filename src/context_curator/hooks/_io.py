@@ -29,7 +29,8 @@ def log(msg: str) -> None:
 
 def read_event() -> dict:
     try:
-        return json.load(sys.stdin)
+        data = json.load(sys.stdin)
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -63,10 +64,12 @@ def _emit_inject(event: dict, text: str) -> None:
 
 def run_hook(handler: Callable[..., HookResult], *, needs_store: bool,
              fail_label: str = "capture") -> None:
+    store = None
     try:
         event = read_event()
         if needs_store:
-            result = handler(event, open_store())
+            store = open_store()
+            result = handler(event, store)
         else:
             result = handler(event)
     except Exception as e:        # FAIL-OPEN
@@ -76,6 +79,14 @@ def run_hook(handler: Callable[..., HookResult], *, needs_store: bool,
             log(f"context-curator: {fail_label} failed: {e}")
         sys.exit(0)
         return
+    finally:
+        if store is not None:
+            close_fn = getattr(store, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
     # inject ONLY on allow (exit 0): a blocking hook must not also write to stdout (design §3.4)
     if result.exit_code == 0 and result.additional_context is not None:
         _emit_inject(event, result.additional_context)

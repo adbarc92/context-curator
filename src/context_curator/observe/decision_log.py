@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from context_curator.guard.config import load_config
+from context_curator.guard.config import DEFAULT_SECRET_PATTERNS, load_config
 from context_curator.guard.secrets import redact_secrets
 from context_curator.store.paths import resolve_db_path
 
@@ -48,6 +48,8 @@ def decision_log_path(session_id: str) -> Path:
 
 def _tail_lines(path: Path, n: int) -> list[str]:
     """Last `n` COMPLETE (newline-terminated) lines, reading only the trailing ~64 KB."""
+    if n <= 0:
+        return []
     try:
         with open(path, "rb") as f:
             f.seek(0, 2)
@@ -110,9 +112,10 @@ def record_decision(session_id: str, prompt_preview: str, source: str,
         prev_set, cur_set = set(prev_keys), set(injected_keys)
         clean_preview = " ".join(prompt_preview.split())
         try:
-            clean_preview = redact_secrets(clean_preview, load_config().secret_patterns)
+            patterns = load_config().secret_patterns
         except Exception:
-            pass
+            patterns = DEFAULT_SECRET_PATTERNS
+        clean_preview = redact_secrets(clean_preview, patterns)
         clean_preview = clean_preview[:80]
         rec = DecisionRecord(
             ts=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -125,7 +128,11 @@ def record_decision(session_id: str, prompt_preview: str, source: str,
             paged_out=[k for k in prev_keys if k not in cur_set],
         )
         path = decision_log_path(session_id)
+        if path.parent.is_symlink() or path.is_symlink():
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
+        if path.parent.is_symlink() or path.is_symlink():
+            return
         prefix = "\n" if _ends_torn(path) else ""   # isolate any torn fragment onto its own line
         with open(path, "a", encoding="utf-8", newline="") as f:
             f.write(prefix + json.dumps(asdict(rec)) + "\n")

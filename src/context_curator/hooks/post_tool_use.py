@@ -7,7 +7,7 @@ from context_curator.capture.file_ledger import capture_file_write
 from context_curator.capture.tool_result import CAPTURE_MAX_CONTENT, capture_tool_result
 from context_curator.entities import entities_from_args
 from context_curator.guard.config import CAPTURE_TTL_S, load_config
-from context_curator.guard.secrets import redact_secrets, scan_secrets
+from context_curator.guard.secrets import redact_secrets
 from context_curator.hooks._io import HookResult, run_hook
 from context_curator.store.interface import Store
 
@@ -32,11 +32,17 @@ def handle(event: dict, store: Store) -> HookResult:
     if resp is not None:
         content = resp if isinstance(resp, str) else json.dumps(resp, sort_keys=True)
         cfg = load_config()
-        if scan_secrets(content, cfg.secret_patterns):
-            content = redact_secrets(content, cfg.secret_patterns)
+        # Single-pass redaction on bounded capture window + 1 KiB guard so secrets straddling
+        # CAPTURE_MAX_CONTENT are redacted without scanning 256 KiB twice.
+        was_long = len(content) > CAPTURE_MAX_CONTENT
+        scan_limit = CAPTURE_MAX_CONTENT + 1024
+        window = content[:scan_limit] if len(content) > scan_limit else content
+        content = redact_secrets(window, cfg.secret_patterns)
+        if was_long or len(content) > CAPTURE_MAX_CONTENT:
+            content = content[:CAPTURE_MAX_CONTENT] + "\n…[truncated]"
         capture_tool_result(store, session_id=session_id, tool_name=tool_name or "tool",
                             content=content, call_id=call_id, ordinal=None,
-                            ttl_s=CAPTURE_TTL_S, max_content=CAPTURE_MAX_CONTENT,
+                            ttl_s=CAPTURE_TTL_S, max_content=None,
                             entities=entities_from_args(tool_input))
     return HookResult(0)
 

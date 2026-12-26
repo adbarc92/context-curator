@@ -39,10 +39,19 @@ def handle(event: dict, store: Store) -> HookResult:
         log(f"context-curator: onloaded {len(chunks)} chunk(s) [curator]")
     else:
         # No keys: dark default (flag off), curator down/warming, or empty semantic selection.
-        # Stream only the newest ONLOAD_POOL_CHARS non-durable chunks (skipping embeddings).
-        pool = store.live_chunks_for_onload(ONLOAD_POOL_CHARS)
-        chunks = stickiness_select(prompt, pool, k=ONLOAD_K,
-                                   token_budget=ONLOAD_TOKEN_BUDGET)
+        # Prefer indexed, bucket-pruned stickiness_onload on SqliteStore (avoids loading 4 MB
+        # of non-selected content and re-tokenizing every turn); fall back to generic Store API.
+        if hasattr(store, "stickiness_onload"):
+            chunks = store.stickiness_onload(
+                prompt,
+                k=ONLOAD_K,
+                token_budget=ONLOAD_TOKEN_BUDGET,
+                pool_chars=ONLOAD_POOL_CHARS,
+            )
+        else:
+            pool = store.live_chunks_for_onload(ONLOAD_POOL_CHARS)
+            chunks = stickiness_select(prompt, pool, k=ONLOAD_K,
+                                       token_budget=ONLOAD_TOKEN_BUDGET)
         log(f"context-curator: onloaded {len(chunks)} chunk(s) [stickiness]")
     # M6 decision log: source reflects what was ACTUALLY injected (curator keys can be filtered to
     # empty by by_key). Fail-open: observability must never break injection.

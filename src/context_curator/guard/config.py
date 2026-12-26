@@ -21,13 +21,17 @@ DEFAULT_SENSITIVE_GLOBS = [
     "**/.aws/**", "**/.ssh/**", "**/secrets/**", "**/*.prod.*", "**/*.secret",
 ]
 _GENERIC_SECRET_PAT = (
-    r"(?i)(?:api[_-]?key|secret|token|password)"
-    r"\s*[:=]\s*['\"][A-Za-z0-9_\-./+=]{16,}['\"]"
+    r"(?i)(?:api[_-]?key|secret|token|password)(?:\\?['\"])?"
+    r"\s*[:=]\s*\\?['\"][A-Za-z0-9_\-./+=]{16,}\\?['\"]"
+)
+_AWS_SECRET_PAT = (
+    r"(?i)aws_secret_access_key(?:\\?['\"])?\s*[:=]\s*"
+    r"\\?['\"][A-Za-z0-9/+=]{20,}\\?['\"]"
 )
 DEFAULT_SECRET_PATTERNS = [
     ("aws-access-key-id", r"AKIA[0-9A-Z]{16}"),
-    ("private-key-block", r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
-    ("aws-secret-quoted", r"(?i)aws_secret_access_key\s*[:=]\s*['\"][A-Za-z0-9/+=]{20,}['\"]"),
+    ("private-key-block", r"-----BEGIN (?:[A-Z0-9-]+ )?PRIVATE KEY-----"),
+    ("aws-secret-quoted", _AWS_SECRET_PAT),
     ("generic-secret",    _GENERIC_SECRET_PAT),
 ]
 

@@ -87,7 +87,8 @@ def write_runtime(path: Path, info: dict) -> None:
 
 def read_runtime(path: Path) -> dict | None:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
 
@@ -99,34 +100,45 @@ def remove_runtime(path: Path) -> None:
         pass
 
 
+_KERNEL32 = None
+
+
+def _get_kernel32():
+    global _KERNEL32
+    if _KERNEL32 is None:
+        import ctypes
+
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k.OpenProcess.restype = ctypes.c_void_p
+        k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k.WaitForSingleObject.restype = ctypes.c_uint32
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        k.CloseHandle.restype = ctypes.c_int
+        _KERNEL32 = k
+    return _KERNEL32
+
+
 def pid_alive(pid: int) -> bool:
-    if pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if os.name == "nt":
         if pid > 0xFFFFFFFF:
             return False
         import ctypes
 
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
+        SYNCHRONIZE = 0x00100000
+        WAIT_TIMEOUT = 0x00000102
         ERROR_ACCESS_DENIED = 5
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
-        kernel32.GetExitCodeProcess.restype = ctypes.c_int
-        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-        kernel32.CloseHandle.restype = ctypes.c_int
-
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
+        kernel32 = _get_kernel32()
+        handle = kernel32.OpenProcess(SYNCHRONIZE, 0, int(pid))
         if not handle:
             return ctypes.get_last_error() == ERROR_ACCESS_DENIED
         try:
-            exit_code = ctypes.c_uint32()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return False
-            return exit_code.value == STILL_ACTIVE
+            # WaitForSingleObject(0) == WAIT_TIMEOUT iff process is still running
+            # (immune to GetExitCodeProcess == STILL_ACTIVE(259) false positive).
+            return kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
         finally:
             kernel32.CloseHandle(handle)
     try:
@@ -163,7 +175,17 @@ def discover(
         return Discovery("ready", info, respawn=False)
     if state in ("warming", "provisioning"):
         deadline = deadlines.get(state, 0)
-        if alive(int(info.get("pid", 0))) and age_s(info.get("started_at", "")) < deadline:
+        raw_pid = info.get("pid", 0)
+        if isinstance(raw_pid, bool):
+            return Discovery(state, info, respawn=True)
+        try:
+            pid = int(raw_pid)
+        except (ValueError, TypeError):
+            return Discovery(state, info, respawn=True)
+        started_at = info.get("started_at", "")
+        if not isinstance(started_at, str):
+            return Discovery(state, info, respawn=True)
+        if alive(pid) and age_s(started_at) < deadline:
             return Discovery(state, info, respawn=False)
     return Discovery(state, info, respawn=True)        # stale/dead/unknown -> respawn
 

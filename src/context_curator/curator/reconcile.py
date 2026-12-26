@@ -14,76 +14,95 @@ from context_curator.store.sqlite_store import SqliteStore, _escape_like
 
 
 def migrate_wrong_dim_once(store: SqliteStore, *, dim: int) -> int:
-    """One-time: NULL out any non-NULL embedding whose length != dim (old 256-dim rows), so the
-    normal backfill re-embeds them. Gated by a cc_meta flag so it runs once per store."""
+    """One-time: NULL out any non-NULL embedding whose length != dim (old 256-dim rows) or
+    whose stored JSON is corrupt/non-list, so the normal backfill re-embeds them."""
     conn = store._conn
     prefix = store._allowed_prefix
     flag_key = f"curator_dim_migrated:{prefix}" if prefix else "curator_dim_migrated"
-    flag = conn.execute("SELECT value FROM cc_meta WHERE key=?", (flag_key,)).fetchone()
-    if flag is not None and flag["value"] == str(dim):
-        return 0
-    if prefix is None:
-        rows = conn.execute(
-            "SELECT key, embedding FROM chunks WHERE embedding IS NOT NULL"
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT key, embedding FROM chunks WHERE embedding IS NOT NULL "
-            "AND (key = ? OR key LIKE ? ESCAPE '\\')",
-            (prefix, _escape_like(prefix) + ":%"),
-        ).fetchall()
-    bad = [
-        r["key"]
-        for r in rows
-        if is_within_scope(r["key"], prefix) and len(json.loads(r["embedding"])) != dim
-    ]
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        for key in bad:
-            conn.execute("UPDATE chunks SET embedding=NULL WHERE key=?", (key,))
-        conn.execute(
-            "INSERT INTO cc_meta(key, value) VALUES(?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (flag_key, str(dim)),
-        )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.rollback()
-        raise
-    return len(bad)
+    with store._lock:
+        flag = conn.execute("SELECT value FROM cc_meta WHERE key=?", (flag_key,)).fetchone()
+        if flag is not None and flag["value"] == str(dim):
+            return 0
+        if prefix is None:
+            rows = conn.execute(
+                "SELECT key, embedding FROM chunks WHERE embedding IS NOT NULL"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT key, embedding FROM chunks WHERE embedding IS NOT NULL "
+                "AND (key = ? OR key LIKE ? ESCAPE '\\')",
+                (prefix, _escape_like(prefix) + ":%"),
+            ).fetchall()
+        bad: list[str] = []
+        for r in rows:
+            if not is_within_scope(r["key"], prefix):
+                continue
+            try:
+                parsed = json.loads(r["embedding"])
+                is_valid = isinstance(parsed, list) and len(parsed) == dim
+            except (ValueError, TypeError):
+                is_valid = False
+            if not is_valid:
+                bad.append(r["key"])
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for key in bad:
+                conn.execute("UPDATE chunks SET embedding=NULL WHERE key=?", (key,))
+            conn.execute(
+                "INSERT INTO cc_meta(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (flag_key, str(dim)),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        return len(bad)
 
 
 def reconcile_once(store: SqliteStore, embedder: Embedder, *, batch: int) -> int:
-    """One tick: SELECT up to `batch` NULL rows, embed them WITH NO LOCK HELD, then a single
-    short BEGIN IMMEDIATE of per-row UPDATEs (embedding only). Returns rows updated."""
+    """One tick: SELECT up to `batch` NULL rows with their `seq`, embed them WITH NO LOCK HELD,
+    then a single short BEGIN IMMEDIATE of conditional UPDATEs (`WHERE key=? AND seq=? AND
+    embedding IS NULL`) so a concurrent rewrite is never stamped with a stale vector."""
     conn = store._conn
     prefix = store._allowed_prefix
-    if prefix is None:
-        rows = conn.execute(
-            "SELECT key, content FROM chunks WHERE embedding IS NULL LIMIT ?", (batch,)
-        ).fetchall()
-    else:
-        raw_rows = conn.execute(
-            "SELECT key, content FROM chunks WHERE embedding IS NULL "
-            "AND (key = ? OR key LIKE ? ESCAPE '\\') LIMIT ?",
-            (prefix, _escape_like(prefix) + ":%", batch),
-        ).fetchall()
-        rows = [r for r in raw_rows if is_within_scope(r["key"], prefix)]
+    with store._lock:
+        if prefix is None:
+            rows = conn.execute(
+                "SELECT key, content, seq FROM chunks WHERE embedding IS NULL LIMIT ?", (batch,)
+            ).fetchall()
+        else:
+            raw_rows = conn.execute(
+                "SELECT key, content, seq FROM chunks WHERE embedding IS NULL "
+                "AND (key = ? OR key LIKE ? ESCAPE '\\') LIMIT ?",
+                (prefix, _escape_like(prefix) + ":%", batch),
+            ).fetchall()
+            rows = [r for r in raw_rows if is_within_scope(r["key"], prefix)]
     if not rows:
         return 0
-    vecs = [(r["key"], embedder.embed(r["content"])) for r in rows]   # OUTSIDE the transaction
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        for key, vec in vecs:
-            if vec is not None:
-                conn.execute(
-                    "UPDATE chunks SET embedding=? WHERE key=?", (json.dumps(vec), key)
-                )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.rollback()
-        raise
-    return sum(1 for _, v in vecs if v is not None)
+    vecs = [
+        (r["key"], r["seq"], r["content"], embedder.embed(r["content"]))
+        for r in rows
+    ]  # OUTSIDE lock/txn
+    updated = 0
+    with store._lock:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for key, seq, content, vec in vecs:
+                if vec is not None:
+                    cur = conn.execute(
+                        "UPDATE chunks SET embedding=? "
+                        "WHERE key=? AND seq=? AND content=? AND embedding IS NULL",
+                        (json.dumps(vec), key, seq, content),
+                    )
+                    updated += cur.rowcount
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+    return updated
 
 
 def reconcile_loop(store: SqliteStore, embedder: Embedder, *, batch: int, interval_s: float,
